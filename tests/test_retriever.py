@@ -83,3 +83,14 @@ def test_retriever_on_real_train_and_dev_tr():
     assert len(mp_ex) == 4
     assert len({turkish_lower(r["answer"]) for r in mp_ex}) == 4
     assert sum(1 for r in mp_ex if is_multi_part_question(r["question"])) >= 2
+
+
+def test_is_ocr_question_distinguishes_text_queries_from_count_and_color():
+    from mmcqa_tr.retriever import is_ocr_question
+
+    assert is_ocr_question("Cezvenin ön yüzünde hangi kelime yazmaktadır?")
+    assert is_ocr_question("Binanın önündeki tabelada ne yazıyor?")
+    assert is_ocr_question("Uçağın gövdesinde hangi havayolu şirketinin adı yer almaktadır?")
+    assert not is_ocr_question("Tabelasında 'YILDIZ' yazan binanın kaç penceresi vardır?")
+    assert not is_ocr_question("Hat panosundaki yazı hangi renktedir?")
+    assert not is_ocr_question("Caminin ana kubbesinin malzemesi nedir?")

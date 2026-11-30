@@ -22,7 +22,7 @@ from pathlib import Path
 from .checkpoint import append_checkpoint_record, load_checkpoint_jsonl
 from .data import load_image_clean
 from .postprocess import clean_tr_answer, strip_think
-from .prompts import OMNI_SYSTEM, prompt_parts
+from .prompts import FEW_SHOT_PRESETS, OMNI_SYSTEM, is_ocr_routed_zero_shot, prompt_parts
 
 FALLBACK_MAX_NEW_TOKENS = 32
 DEFAULT_MAX_RETRIES = 2
@@ -271,9 +271,16 @@ def run_experiment(rows: list[dict], media_root: Path, out_jsonl: Path, *, model
         "retriever_id": retriever_id,
     }
     selected = rows[:limit] if limit else list(rows)
+    if prompt_preset in FEW_SHOT_PRESETS and not few_shot and few_shot_retriever is None:
+        raise ValueError(f"preset {prompt_preset!r} needs few_shot exemplars or few_shot_retriever")
     if selected:
-        probe_shots = few_shot_retriever.retrieve(selected[0], k=few_shot_k) if few_shot_retriever is not None else few_shot
-        prompt_parts(selected[0]["question"], prompt_preset, few_shot=probe_shots)  # fail fast on a bad preset
+        probe_row = next((r for r in selected if not is_ocr_routed_zero_shot(r["question"], prompt_preset)), selected[0])
+        if is_ocr_routed_zero_shot(probe_row["question"], prompt_preset):
+            probe_shots = None
+        else:
+            probe_shots = (few_shot_retriever.retrieve(probe_row, k=few_shot_k)
+                           if few_shot_retriever is not None else few_shot)
+        prompt_parts(probe_row["question"], prompt_preset, few_shot=probe_shots)  # fail fast on a bad preset
 
     out_jsonl, media_root = Path(out_jsonl), Path(media_root)
     done, dropped = load_checkpoint_jsonl(out_jsonl)
@@ -299,10 +306,15 @@ def run_experiment(rows: list[dict], media_root: Path, out_jsonl: Path, *, model
         truncated = fallback = False
         answer = ""
         exemplar_ids: list[str] = []
+        ocr_routed = is_ocr_routed_zero_shot(row["question"], prompt_preset)
         prev_attempts = int((done.get(str(row["id"])) or {}).get("attempts", 0))
         try:
             image = load_image_clean(media_root / row["image"])
-            row_shots = few_shot_retriever.retrieve(row, k=few_shot_k) if few_shot_retriever is not None else few_shot
+            if ocr_routed:
+                row_shots = None
+            else:
+                row_shots = (few_shot_retriever.retrieve(row, k=few_shot_k)
+                             if few_shot_retriever is not None else few_shot)
             exemplar_ids = [str(r["id"]) for r in row_shots or []]
             parts = prompt_parts(row["question"], prompt_preset, few_shot=row_shots)
             raw, grid = backend.generate(image, parts, enable_thinking=enable_thinking, max_new_tokens=max_new_tokens)
@@ -326,8 +338,8 @@ def run_experiment(rows: list[dict], media_root: Path, out_jsonl: Path, *, model
         max_tokens_seen = max(max_tokens_seen, tokens or 0)
         append_checkpoint_record(out_jsonl, {
             "id": str(row["id"]), "raw_output": raw, "raw_answer": answer, "clean_answer": clean_tr_answer(answer),
-            "attempts": prev_attempts + 1, "exemplar_ids": exemplar_ids, "truncated_think": truncated,
-            "think_fallback": fallback, "image_grid_thw": grid, "visual_tokens": tokens,
+            "attempts": prev_attempts + 1, "exemplar_ids": exemplar_ids, "ocr_routed": ocr_routed,
+            "truncated_think": truncated, "think_fallback": fallback, "image_grid_thw": grid, "visual_tokens": tokens,
             "seconds": round(elapsed, 3), "error": error, **config,
         })
         seconds.append(elapsed)

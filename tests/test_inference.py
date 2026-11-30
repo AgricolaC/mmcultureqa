@@ -417,3 +417,33 @@ def test_load_backend_skips_visual_modules_and_sets_use_fast(monkeypatch):
         assert b2.info()["skip_visual_4bit"] is False
     finally:
         inference._MODEL_CACHE.clear()
+
+
+def test_run_experiment_ocr_routed_skips_exemplars_only_for_ocr_questions(media, tmp_path, monkeypatch):
+    from mmcqa_tr.retriever import QuestionTemplateRetriever
+
+    root, rows = media
+    rows[0]["question"] = "Tabelada hangi kelime yazmaktadır?"
+    rows[1]["question"] = "Görselde kaç kişi var?"
+    train_rows = [
+        {"id": "t1", "image": "images/t1.jpg", "question": "Kaç pencere var?", "answer": "2"},
+        {"id": "t2", "image": "images/t2.jpg", "question": "Kaç ağaç var?", "answer": "4"},
+        {"id": "t3", "image": "images/t3.jpg", "question": "Tabelada ne yazıyor?", "answer": "TURKCELL"},
+    ]
+    ret = QuestionTemplateRetriever(train_rows)
+    seen_parts = []
+
+    class Recording(FakeBackend):
+        def generate(self, image, parts, **kw):
+            seen_parts.append(parts)
+            return "Turkcell" if "kelime" in parts[-2] else "2", self.grid
+
+    _use(monkeypatch, Recording())
+    out = tmp_path / "ocr_routed.jsonl"
+    run_experiment(rows, root, out, model_key="qwen3_vl_8b", prompt_preset="vlmeval_dynamic_ocr_routed_tr",
+                   max_visual_tokens=1280, few_shot_retriever=ret, few_shot_k=2, limit=2)
+    recs, _ = load_checkpoint_jsonl(out)
+    assert recs["r0"]["ocr_routed"] is True and recs["r0"]["exemplar_ids"] == []
+    assert len(seen_parts[0]) == 2 and "bir ila üç kelime" in seen_parts[0][1]
+    assert recs["r1"]["ocr_routed"] is False and len(recs["r1"]["exemplar_ids"]) == 2
+    assert len(seen_parts[1]) == 3 and "single word or short phrase" in seen_parts[1][2]

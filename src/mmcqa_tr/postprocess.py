@@ -17,6 +17,10 @@ _TR_UPPER = {"i": "İ", "ı": "I"}
 _TR_LOWER = {"İ": "i", "I": "ı"}
 
 _PREFIX_RE = re.compile(r"^\s*(?:cevap|yanıt|yanit|answer)\s*[:：]\s*", re.IGNORECASE)
+# Few-shot template echo / continuation markers observed in dynamic few-shot outputs:
+# e.g. "1204 1349 - 1204 = 145 Cevap: 145" or "Tiyatro Soru: Yarım daire..." or "İnci Not: ...".
+_EMBEDDED_ANSWER_RE = re.compile(r"(?:^|\s)(?:cevap|yanıt|yanit|answer)\s*[:：]\s*", re.IGNORECASE)
+_TRAILING_CONT_RE = re.compile(r"\s+(?:soru|question|not|note|açıklama|aciklama)\s*[:：]", re.IGNORECASE)
 _QUOTE_PAIRS = {'"': '"', "'": "'", "«": "»", "“": "”", "„": "“", "‘": "’", "`": "`"}
 
 # Trailing periods that carry meaning and are kept (gold examples: "Tiffany & Co.").
@@ -52,6 +56,22 @@ def _strip_prefix(text: str) -> str:
         if stripped == text:
             return text
         text = stripped
+
+
+def _strip_template_echo(text: str) -> str:
+    """Recover the answer when a few-shot prompt echoes ``Cevap:`` or hallucinates ``Soru:``/``Not:``."""
+    matches = list(_EMBEDDED_ANSWER_RE.finditer(text))
+    for match in reversed(matches):
+        tail = text[match.end():].strip()
+        if tail:
+            text = tail
+            break
+    cont = _TRAILING_CONT_RE.search(text)
+    if cont:
+        head = text[:cont.start()].strip()
+        if head:
+            text = head
+    return text
 
 
 def _unwrap_quotes(text: str) -> str:
@@ -96,6 +116,7 @@ def clean_tr_answer(raw: str) -> str:
     if raw is None:
         return ""
     text = " ".join(str(raw).split())
+    text = _strip_template_echo(text)
     text = _strip_prefix(text)
     text = _unwrap_quotes(text)
     text = _strip_trailing_periods(text)

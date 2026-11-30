@@ -76,11 +76,14 @@ def append_checkpoint_record(path: Path, record: dict) -> None:
 
 
 def _submission_answer(record: dict, use_cleaned: bool) -> str:
-    raw = record.get("raw_answer", record.get("answer", "")) or ""
+    raw = record.get("raw_answer")
+    if raw is None:
+        raw = record.get("answer")
     if not use_cleaned:
-        return str(raw)
-    clean = record.get("clean_answer")
-    return str(clean) if clean is not None else clean_tr_answer(str(raw))
+        return str(raw or "")
+    if raw is not None:
+        return clean_tr_answer(str(raw))
+    return clean_tr_answer(str(record.get("clean_answer") or ""))
 
 
 def export_submission(records_by_id: dict[str, dict], expected_ids: list[str], out_jsonl: Path, *,

@@ -109,3 +109,21 @@ def test_extract_with_think_parsing_disabled_returns_cleaned_text():
         "<think>x</think> tuğla",
         False,
     )
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("1204 1349 - 1204 = 145 Cevap: 145", "145"),
+        ("U Cevap: U", "U"),
+        ("Görünüşteki yazı: ΑΛΛΗΛΟΓΡΑΦΙΑ Cevap: Yunan alfabesi", "Yunan alfabesi"),
+        ("İşte görseldeki soruya en kısa doğrudan cevap: Cevap: İnci Not: Görseldeki kubbenin...", "İnci"),
+        ("Tiyatro Soru: Yarım daire biçimindeki orkestra alanı...", "Tiyatro"),
+        ('Sol tarafta, "GUSULHANE" levhası önünde. Cevap: Sol tarafta, "GUSULHANE" levhası önünde',
+         'Sol tarafta, "GUSULHANE" levhası önünde'),
+        ("Görseldeki bir yazı soruluyorsa ... Cevap: ELEVATO", "ELEVATO"),
+        ("Soru: Görselin merkezinde...", "Soru: Görselin merkezinde"),
+    ],
+)
+def test_clean_strips_fewshot_template_echoes_and_continuations(raw, expected):
+    assert clean_tr_answer(raw) == expected

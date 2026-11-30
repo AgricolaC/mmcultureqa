@@ -8,6 +8,8 @@ organizer wording verbatim (``baselines/baseline_qa_colab.ipynb`` cell 10, whose
 
 from __future__ import annotations
 
+from .retriever import is_ocr_question
+
 # Qwen2.5-Omni expects its own system identity (official notebook cell 10).
 OMNI_SYSTEM = ("You are Qwen, a virtual human developed by the Qwen Team, Alibaba Group, capable of "
                "perceiving auditory and visual inputs, as well as generating text and speech.")
@@ -42,8 +44,23 @@ PROMPT_PRESETS: dict[str, str] = {
     "vlmeval_en_tr": _VLMEVAL_EN_TR,                                            # Run 2c (Qwen-VL native golden)
     "concise_tr_clean": _CONCISE_TR_CLEAN,                                      # Run 2d (clean TR, zero anchors)
     "dynamic_fewshot_tr": _CONCISE_TR_CLEAN,                                    # Run 2e (+ SOV dynamic exemplars)
+    "vlmeval_dynamic_tr": _VLMEVAL_EN_TR,                                       # Run 2f (vlmeval EN + SOV dyn)
+    "vlmeval_dynamic_ocr_routed_tr": _VLMEVAL_EN_TR,                            # Run 2g (2f + OCR->concise_tr zs)
+    "dynamic_ocr_routed_tr": _CONCISE_TR_CLEAN,                                 # Run 2h (2e + OCR->concise_tr zs)
 }
-FEW_SHOT_PRESETS = {"concise_tr_fewshot", "dynamic_fewshot_tr"}
+FEW_SHOT_PRESETS = {
+    "concise_tr_fewshot",
+    "dynamic_fewshot_tr",
+    "vlmeval_dynamic_tr",
+    "vlmeval_dynamic_ocr_routed_tr",
+    "dynamic_ocr_routed_tr",
+}
+OCR_ROUTED_PRESETS = {"vlmeval_dynamic_ocr_routed_tr", "dynamic_ocr_routed_tr"}
+
+
+def is_ocr_routed_zero_shot(question: str, preset: str) -> bool:
+    """True when ``preset`` routes ``question`` to zero-shot ``concise_tr`` instead of few-shot."""
+    return preset in OCR_ROUTED_PRESETS and is_ocr_question(question)
 
 
 def _few_shot_block(few_shot: list[dict]) -> str:
@@ -54,10 +71,14 @@ def _few_shot_block(few_shot: list[dict]) -> str:
 def prompt_parts(question: str, preset: str, *, few_shot: list[dict] | None = None) -> list[str]:
     """Ordered text parts placed after the image for ``preset``.
 
-    The few-shot preset prepends one text-only block of ``Soru:/Cevap:`` exemplars and
-    otherwise equals ``concise_tr``, so Run 2b differs from Run 2a in that block only.
+    The few-shot presets prepend one text-only block of ``Soru:/Cevap:`` exemplars.
+    OCR-routed presets omit the few-shot block and switch to ``concise_tr`` on OCR
+    questions (``is_ocr_question``), preventing ALL-CAPS contagion and brand-prior
+    override from ``train_tr`` exemplars.
     """
     instruction = PROMPT_PRESETS[preset]
+    if is_ocr_routed_zero_shot(question, preset):
+        return [question, _CONCISE_TR]
     if preset in FEW_SHOT_PRESETS:
         if not few_shot:
             raise ValueError(f"preset {preset!r} needs few_shot exemplars")

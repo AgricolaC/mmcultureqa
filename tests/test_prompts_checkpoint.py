@@ -25,6 +25,9 @@ def test_presets_present():
         "vlmeval_en_tr",
         "concise_tr_clean",
         "dynamic_fewshot_tr",
+        "vlmeval_dynamic_tr",
+        "vlmeval_dynamic_ocr_routed_tr",
+        "dynamic_ocr_routed_tr",
     }
 
 
@@ -35,8 +38,27 @@ def test_new_clean_and_vlmeval_presets():
     assert tr_parts[0] == Q and "rakamlarla" in tr_parts[1] and "ör." not in tr_parts[1]
     dyn_parts = prompt_parts(Q, "dynamic_fewshot_tr", few_shot=SHOTS)
     assert dyn_parts[1:] == tr_parts and dyn_parts[0].startswith("Örnek")
+    vlm_dyn = prompt_parts(Q, "vlmeval_dynamic_tr", few_shot=SHOTS)
+    assert vlm_dyn[1:] == en_parts and vlm_dyn[0].startswith("Örnek")
     with pytest.raises(ValueError):
         prompt_parts(Q, "dynamic_fewshot_tr")
+    with pytest.raises(ValueError):
+        prompt_parts(Q, "vlmeval_dynamic_tr")
+
+
+def test_ocr_routed_presets_bypass_fewshot_only_on_ocr_questions():
+    non_ocr_q = "Görselde kaç adet minare görülmektedir?"
+    # Q asks "hangi kelime yazmaktadır?" -> routed to zero-shot concise_tr without exemplars.
+    assert prompt_parts(Q, "vlmeval_dynamic_ocr_routed_tr") == prompt_parts(Q, "concise_tr")
+    assert prompt_parts(Q, "vlmeval_dynamic_ocr_routed_tr", few_shot=SHOTS) == prompt_parts(Q, "concise_tr")
+    assert prompt_parts(Q, "dynamic_ocr_routed_tr") == prompt_parts(Q, "concise_tr")
+    # Non-OCR question keeps full few-shot exemplars + its designated header.
+    assert prompt_parts(non_ocr_q, "vlmeval_dynamic_ocr_routed_tr", few_shot=SHOTS) == prompt_parts(
+        non_ocr_q, "vlmeval_dynamic_tr", few_shot=SHOTS)
+    assert prompt_parts(non_ocr_q, "dynamic_ocr_routed_tr", few_shot=SHOTS) == prompt_parts(
+        non_ocr_q, "dynamic_fewshot_tr", few_shot=SHOTS)
+    with pytest.raises(ValueError):
+        prompt_parts(non_ocr_q, "vlmeval_dynamic_ocr_routed_tr")
 
 
 def test_official_notebook_is_verbatim_organizer_wording():
@@ -190,3 +212,10 @@ def test_export_hard_fails_on_id_mismatch(tmp_path, expected, match):
     with pytest.raises(ValueError, match=match):
         export_submission(RECORDS, expected, out)
     assert not out.exists()
+
+
+def test_export_recleans_from_raw_answer_ignoring_stale_clean_answer(tmp_path):
+    recs = {"a": {"id": "a", "raw_answer": "1204 1349 - 1204 = 145 Cevap: 145", "clean_answer": "stale echo"}}
+    out = tmp_path / "p.jsonl"
+    export_submission(recs, ["a"], out, use_cleaned=True, make_zip=False)
+    assert _read_jsonl(out) == [{"id": "a", "answer": "145", "lang": "tr"}]

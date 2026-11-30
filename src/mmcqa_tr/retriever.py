@@ -31,7 +31,32 @@ _INTERROGATIVE_RE = re.compile(
 )
 _COUNT_RE = re.compile(r"\b(kaç\w*|sayısı|adet|tane)\b")
 _OCR_RE = re.compile(r"(yazmakta|yazılı|yazıyor|yazar|tabela|levha|plaka|kelime|harf|ifade|etiket)")
+_OCR_ASK_RE = re.compile(
+    r"(?:ne\s+yaz\w*|hangi\s+(?:\w+\s+){0,2}(?:yaz\w*|kelime\w*|harf\w*|ifade\w*|rakam\w*|sayı\w*|"
+    r"metin\w*|marka\w*|şirket\w*|banka\w*|isim\w*|ad\w*|plaka\w*|kod\w*|numara\w*)"
+    r"|(?:yazmakta\w*|yazılıdır|yazmaktadır|yazıyor\w*|yazar)\s*\??$"
+    r"|(?:kelime\w*|harf\w*|ifade\w*|yazı\w*|metin\w*|plaka\w*|etiket\w*)\s+(?:nedir|nelerdir|hangisidir)\s*\??$)"
+)
+_OCR_TAIL_RE = re.compile(r"(yazmakta|yazıyor|yazılıdır|yazar|kelime|harf|ifade|plaka)")
+_COUNT_TAIL_RE = re.compile(r"\b(?:kaç|sayısı)\b")
+_COLOR_TAIL_RE = re.compile(r"\b(?:renk|rengi|rengindedir)\b")
 _SCHEMA_VERSION = "sov_tfidf_v1"
+
+
+def is_ocr_question(question: str) -> bool:
+    """True when a Turkish question asks to transcribe text/names printed in the image.
+
+    Tail-aware and excludes count/color questions that merely mention a sign in the premise
+    (93% precision for ``ocr_allcaps`` on ``dev_tr``). Used by OCR-routed few-shot presets to
+    bypass text-only exemplars that otherwise cause ALL-CAPS contagion and brand-prior override.
+    """
+    ql = turkish_lower(question).strip()
+    if _COUNT_TAIL_RE.search(ql[-60:]) or _COLOR_TAIL_RE.search(ql[-50:]):
+        return False
+    if _OCR_ASK_RE.search(ql):
+        return True
+    tail = " ".join(ql.split()[-7:])
+    return bool(_OCR_TAIL_RE.search(tail))
 
 
 def is_multi_part_question(question: str) -> bool:
