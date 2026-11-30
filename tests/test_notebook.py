@@ -82,12 +82,19 @@ def test_config_and_hygiene_switches(nb):
     assert re.search(r"^DEV_SUBSET_N = 330\b", src, re.M)
     assert re.search(r'^RUN2_MODEL = "qwen3_vl_8b"', src, re.M)
     assert re.search(r"^ENABLE_THINKING = False\b", src, re.M)
-    assert "pip install -q --no-deps" in src and "git+{" in src
+    assert "pip install -q --no-deps" in src and "git+{REPO_URL}" in src
     assert "torch==2.6.0" in src and "transformers==4.57.6" in src and "bert-score==0.3.12" in src
     assert "mmcultureqa-semeval27/mmcultureqa" in src
     assert "/content/drive/MyDrive/mmcqa_tr" in src
     assert "nvidia-smi" in src
     assert ".capitalize(" not in src
+    # Review B1/B2/A3/A6/A9 regression guards:
+    assert "SMOKE_PASSED = True" in src and "assert SMOKE_PASSED" in src
+    assert "LADDER_BUDGET_H" in src and "MAX_DEGENERATE_RATE" in src
+    assert '--no-deps "git+https://github.com/huggingface/transformers.git"' not in src
+    assert "transformers>=5.0,<6" in src
+    assert "https://{_token}@" not in src
+    assert "heldout_recs" in src
 
 
 def test_ablation_ladder_is_one_factor_at_a_time(nb):

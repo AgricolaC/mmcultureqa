@@ -25,7 +25,16 @@ from .postprocess import clean_tr_answer, strip_think
 from .prompts import OMNI_SYSTEM, prompt_parts
 
 FALLBACK_MAX_NEW_TOKENS = 32
-_CONFIG_KEYS = ("model_key", "prompt_preset", "max_visual_tokens", "quantize_4bit", "enable_thinking")
+DEFAULT_MAX_RETRIES = 2
+_CONFIG_KEYS = (
+    "model_key",
+    "prompt_preset",
+    "max_visual_tokens",
+    "quantize_4bit",
+    "enable_thinking",
+    "max_new_tokens",
+    "few_shot_ids",
+)
 
 
 @dataclass(frozen=True)
@@ -195,8 +204,19 @@ def release_models() -> None:
 
 
 # ----------------------------------------------------------------------------- runner
-def _needs_run(record: dict | None) -> bool:
-    return record is None or bool(record.get("error")) or not str(record.get("raw_answer", "")).strip()
+def is_degenerate_answer(text: str) -> bool:
+    """True when an answer is empty or contains no alphanumeric characters (e.g. '!!!!')."""
+    s = (text or "").strip()
+    return not s or not any(ch.isalnum() for ch in s)
+
+
+def _needs_run(record: dict | None, *, max_retries: int = DEFAULT_MAX_RETRIES) -> bool:
+    if record is None:
+        return True
+    failed = bool(record.get("error")) or not str(record.get("raw_answer", "")).strip()
+    if not failed:
+        return False
+    return int(record.get("attempts", 1)) < max_retries
 
 
 def _write_meta(path: Path, meta: dict) -> None:
@@ -206,24 +226,36 @@ def _write_meta(path: Path, meta: dict) -> None:
 def run_experiment(rows: list[dict], media_root: Path, out_jsonl: Path, *, model_key: str, prompt_preset: str,
                    max_visual_tokens: int, quantize_4bit: bool = True, max_new_tokens: int = 32,
                    enable_thinking: bool = False, few_shot: list[dict] | None = None, limit: int | None = None,
-                   kill_sec_per_item: float | None = None) -> dict:
+                   kill_sec_per_item: float | None = None, max_retries: int = DEFAULT_MAX_RETRIES) -> dict:
     """Answer ``rows`` (first ``limit``), appending one checkpoint record per item.
 
-    Resumes from ``out_jsonl`` (retrying errored or empty items) and refuses to mix a
-    different config into an existing checkpoint. Each record keeps ``raw_output``,
-    ``raw_answer`` (after ``</think>``), ``clean_answer``, ``image_grid_thw``,
-    ``visual_tokens`` and ``seconds``. A truncated ``<think>`` triggers one short
-    ``enable_thinking=False`` pass. With ``kill_sec_per_item`` the run stops early when
-    the mean s/item (first item excluded as warm-up) exceeds it, or on CUDA OOM, and
-    reports ``killed``/``diagnostic``. Run metadata goes to ``<out_jsonl>.meta.json``.
+    Resumes from ``out_jsonl`` (retrying errored or empty items up to ``max_retries``
+    total attempts so a deterministic failure cannot block export forever) and refuses to
+    mix a different config into an existing checkpoint. Each record keeps ``raw_output``,
+    ``raw_answer`` (after ``</think>``), ``clean_answer``, ``attempts``,
+    ``image_grid_thw``, ``visual_tokens`` and ``seconds``. A truncated ``<think>``
+    triggers one short ``enable_thinking=False`` pass. With ``kill_sec_per_item`` the run
+    stops early when the mean s/item (first item excluded as warm-up) exceeds it, or on
+    CUDA OOM, and reports ``killed``/``diagnostic``. Run metadata goes to
+    ``<out_jsonl>.meta.json``.
     """
     spec = MODEL_PRESETS[model_key]
     if enable_thinking and not spec.supports_thinking:
         raise ValueError(f"{model_key} is not a thinking model; enable_thinking must be False")
     if max_visual_tokens <= 0:
         raise ValueError("max_visual_tokens must be positive")
-    config = {"model_key": model_key, "prompt_preset": prompt_preset, "max_visual_tokens": max_visual_tokens,
-              "quantize_4bit": quantize_4bit, "enable_thinking": enable_thinking}
+    if max_retries <= 0:
+        raise ValueError("max_retries must be positive")
+    few_shot_ids = [str(r["id"]) for r in few_shot or []]
+    config = {
+        "model_key": model_key,
+        "prompt_preset": prompt_preset,
+        "max_visual_tokens": max_visual_tokens,
+        "quantize_4bit": quantize_4bit,
+        "enable_thinking": enable_thinking,
+        "max_new_tokens": max_new_tokens,
+        "few_shot_ids": few_shot_ids,
+    }
     selected = rows[:limit] if limit else list(rows)
     if selected:
         prompt_parts(selected[0]["question"], prompt_preset, few_shot=few_shot)  # fail fast on a bad preset
@@ -234,8 +266,8 @@ def run_experiment(rows: list[dict], media_root: Path, out_jsonl: Path, *, model
         if any(rec.get(k) != config[k] for k in _CONFIG_KEYS if k in rec):
             raise ValueError(f"{out_jsonl} holds records from a different config "
                              f"({ {k: rec.get(k) for k in _CONFIG_KEYS} } vs {config}); use a new file")
-    todo = [r for r in selected if _needs_run(done.get(str(r["id"])))]
-    print(f"[run] {out_jsonl.name}: {len(selected) - len(todo)} done, {len(todo)} to run"
+    todo = [r for r in selected if _needs_run(done.get(str(r["id"])), max_retries=max_retries)]
+    print(f"[run] {out_jsonl.name}: {len(selected) - len(todo)} settled, {len(todo)} to run"
           + (f", {dropped} corrupt lines dropped" if dropped else ""))
 
     backend = load_backend(spec, max_visual_tokens=max_visual_tokens, quantize_4bit=quantize_4bit) if todo else None
@@ -246,6 +278,7 @@ def run_experiment(rows: list[dict], media_root: Path, out_jsonl: Path, *, model
         raw, grid, error = "", None, None
         truncated = fallback = False
         answer = ""
+        prev_attempts = int((done.get(str(row["id"])) or {}).get("attempts", 0))
         try:
             image = load_image_clean(media_root / row["image"])
             parts = prompt_parts(row["question"], prompt_preset, few_shot=few_shot)
@@ -270,8 +303,8 @@ def run_experiment(rows: list[dict], media_root: Path, out_jsonl: Path, *, model
         max_tokens_seen = max(max_tokens_seen, tokens or 0)
         append_checkpoint_record(out_jsonl, {
             "id": str(row["id"]), "raw_output": raw, "raw_answer": answer, "clean_answer": clean_tr_answer(answer),
-            "truncated_think": truncated, "think_fallback": fallback, "image_grid_thw": grid,
-            "visual_tokens": tokens, "seconds": round(elapsed, 3), "error": error, **config,
+            "attempts": prev_attempts + 1, "truncated_think": truncated, "think_fallback": fallback,
+            "image_grid_thw": grid, "visual_tokens": tokens, "seconds": round(elapsed, 3), "error": error, **config,
         })
         seconds.append(elapsed)
         if i % 10 == 0 or i == len(todo):
@@ -294,17 +327,22 @@ def run_experiment(rows: list[dict], media_root: Path, out_jsonl: Path, *, model
     records = {k: v for k, v in records.items() if k in selected_ids}
     item_secs = [float(r["seconds"]) for r in records.values() if r.get("seconds") is not None]
     sec_per_item = statistics.median(item_secs) if item_secs else None
+    n_done = sum(1 for r in records.values() if not r.get("error") and str(r.get("raw_answer", "")).strip())
+    n_settled = sum(1 for r in records.values() if not _needs_run(r, max_retries=max_retries))
+    n_degenerate = sum(1 for r in records.values() if is_degenerate_answer(r.get("clean_answer", "")))
+    degenerate_rate = round(n_degenerate / len(records), 4) if records else 0.0
     meta = {
-        **config, "model_id": spec.model_id, "spec": asdict(spec), "max_new_tokens": max_new_tokens,
+        **config, "model_id": spec.model_id, "spec": asdict(spec),
         "max_pixels": visual_tokens_to_max_pixels(spec, max_visual_tokens), "n_selected": len(selected),
-        "n_done": sum(1 for r in records.values() if not _needs_run(r)), "n_new": len(seconds),
+        "n_done": n_done, "n_settled": n_settled, "n_new": len(seconds), "max_retries": max_retries,
         "n_errors": sum(1 for r in records.values() if r.get("error")),
+        "n_degenerate": n_degenerate, "degenerate_rate": degenerate_rate,
         "n_think_fallback": sum(1 for r in records.values() if r.get("think_fallback")),
         "max_visual_tokens_seen": max([r.get("visual_tokens") or 0 for r in records.values()] + [max_tokens_seen]),
         "sec_per_item_median": sec_per_item, "killed": killed, "diagnostic": diagnostic,
         "projected_hours": {str(n): (round(n * sec_per_item / 3600, 2) if sec_per_item else None)
                             for n in (330, 998, 985)},
-        "backend": backend.info() if backend else None, "few_shot_ids": [r["id"] for r in few_shot or []],
+        "backend": backend.info() if backend else None,
         "timestamp": time.strftime("%Y-%m-%dT%H:%M:%S"),
     }
     _write_meta(out_jsonl.with_suffix(".meta.json"), meta)

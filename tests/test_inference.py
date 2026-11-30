@@ -249,3 +249,54 @@ def test_run_experiment_fewshot_preset_passes_exemplars(media, tmp_path, monkeyp
     run_experiment(rows, root, tmp_path / "fs.jsonl", model_key="qwen3_vl_8b", prompt_preset="concise_tr_fewshot",
                    max_visual_tokens=1280, few_shot=shots, limit=1)
     assert seen[0][0].startswith("Örnek") and "Soru: Kaç?\nCevap: 2" in seen[0][0]
+
+
+def test_run_experiment_refuses_max_new_tokens_and_few_shot_mismatch(media, tmp_path, monkeypatch):
+    root, rows = media
+    out = tmp_path / "cfg.jsonl"
+    _use(monkeypatch, FakeBackend())
+    shots_a = [{"id": "t1", "question": "Kaç?", "answer": "2"}]
+    shots_b = [{"id": "t2", "question": "Ne?", "answer": "Tuğla"}]
+    run_experiment(rows, root, out, model_key="qwen3_vl_8b", prompt_preset="concise_tr_fewshot",
+                   max_visual_tokens=1280, max_new_tokens=32, few_shot=shots_a, limit=1)
+    with pytest.raises(ValueError, match="different config"):
+        run_experiment(rows, root, out, model_key="qwen3_vl_8b", prompt_preset="concise_tr_fewshot",
+                       max_visual_tokens=1280, max_new_tokens=64, few_shot=shots_a, limit=2)
+    with pytest.raises(ValueError, match="different config"):
+        run_experiment(rows, root, out, model_key="qwen3_vl_8b", prompt_preset="concise_tr_fewshot",
+                       max_visual_tokens=1280, max_new_tokens=32, few_shot=shots_b, limit=2)
+
+
+def test_run_experiment_bounded_retries_settle_persistent_failures(media, tmp_path, monkeypatch):
+    root, rows = media
+    out = tmp_path / "retry.jsonl"
+    b1 = FakeBackend(fail_ids={"r1"})
+    _use(monkeypatch, b1)
+    s1 = run_experiment(rows, root, out, model_key="qwen25_omni_3b", prompt_preset="concise_tr",
+                        max_visual_tokens=512, max_retries=2, limit=3)
+    assert s1["n_done"] == 2 and s1["n_settled"] == 2 and s1["n_errors"] == 1
+    b2 = FakeBackend(fail_ids={"r1"})
+    _use(monkeypatch, b2)
+    s2 = run_experiment(rows, root, out, model_key="qwen25_omni_3b", prompt_preset="concise_tr",
+                        max_visual_tokens=512, max_retries=2, limit=3)
+    assert [c[0] for c in b2.calls] == ["r1"]
+    assert s2["n_done"] == 2 and s2["n_settled"] == 3 and s2["n_errors"] == 1
+    # Third run must not retry r1 again (prevents infinite export block; impl-review A2).
+    b3 = FakeBackend(fail_ids={"r1"})
+    loads = _use(monkeypatch, b3)
+    s3 = run_experiment(rows, root, out, model_key="qwen25_omni_3b", prompt_preset="concise_tr",
+                        max_visual_tokens=512, max_retries=2, limit=3)
+    assert loads == [] and s3["n_new"] == 0 and s3["n_settled"] == 3
+
+
+def test_is_degenerate_answer_and_rate_tracking(media, tmp_path, monkeypatch):
+    assert inference.is_degenerate_answer("")
+    assert inference.is_degenerate_answer("!!!!")
+    assert inference.is_degenerate_answer("...")
+    assert not inference.is_degenerate_answer("2")
+    assert not inference.is_degenerate_answer("Tuğla")
+    root, rows = media
+    _use(monkeypatch, FakeBackend(replies={"r0": "!!!!", "r1": "Tuğla"}))
+    s = run_experiment(rows, root, tmp_path / "deg.jsonl", model_key="qwen25_omni_3b",
+                       prompt_preset="concise_tr", max_visual_tokens=512, limit=2)
+    assert s["n_degenerate"] == 1 and s["degenerate_rate"] == 0.5
