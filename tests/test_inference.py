@@ -109,8 +109,8 @@ def media(tmp_path):
 def _use(monkeypatch, backend):
     loads = []
 
-    def fake_load(spec, *, max_visual_tokens, quantize_4bit):
-        loads.append((spec.model_id, max_visual_tokens, quantize_4bit))
+    def fake_load(spec, *, max_visual_tokens, quantize_4bit, skip_visual_4bit=True):
+        loads.append((spec.model_id, max_visual_tokens, quantize_4bit, skip_visual_4bit))
         return backend
 
     monkeypatch.setattr(inference, "load_backend", fake_load)
@@ -124,7 +124,7 @@ def test_run_experiment_writes_raw_and_clean_and_meta(media, tmp_path, monkeypat
     out = tmp_path / "runs" / "run0.jsonl"
     summary = run_experiment(rows, root, out, model_key="qwen25_omni_3b", prompt_preset="official_notebook",
                              max_visual_tokens=512, limit=4)
-    assert loads == [("Qwen/Qwen2.5-Omni-3B", 512, True)]
+    assert loads == [("Qwen/Qwen2.5-Omni-3B", 512, True, True)]
     records, dropped = load_checkpoint_jsonl(out)
     assert dropped == 0 and sorted(records) == ["r0", "r1", "r2", "r3"]
     rec = records["r0"]
@@ -333,3 +333,87 @@ def test_run_experiment_dynamic_fewshot_retriever_logs_exemplars_and_guards_conf
     with pytest.raises(ValueError, match="not both"):
         run_experiment(rows, root, tmp_path / "bad.jsonl", model_key="qwen3_vl_8b", prompt_preset="dynamic_fewshot_tr",
                        max_visual_tokens=1280, few_shot=train_rows[:1], few_shot_retriever=ret, limit=1)
+
+
+def test_run_experiment_guards_skip_visual_4bit_and_legacy_checkpoints(media, tmp_path, monkeypatch):
+    root, rows = media
+    out = tmp_path / "vis.jsonl"
+    _use(monkeypatch, FakeBackend())
+    run_experiment(rows, root, out, model_key="qwen3_vl_8b", prompt_preset="concise_tr",
+                   max_visual_tokens=1280, skip_visual_4bit=False, limit=1)
+    with pytest.raises(ValueError, match="different config"):
+        run_experiment(rows, root, out, model_key="qwen3_vl_8b", prompt_preset="concise_tr",
+                       max_visual_tokens=1280, skip_visual_4bit=True, limit=2)
+    # Strip skip_visual_4bit to simulate a pre-fix checkpoint; resuming with True must still fail visibly.
+    lines = [json.loads(line) for line in out.read_text(encoding="utf-8").splitlines() if line.strip()]
+    for rec in lines:
+        rec.pop("skip_visual_4bit", None)
+    out.write_text("\n".join(json.dumps(r) for r in lines) + "\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="different config"):
+        run_experiment(rows, root, out, model_key="qwen3_vl_8b", prompt_preset="concise_tr",
+                       max_visual_tokens=1280, skip_visual_4bit=True, limit=2)
+    # Explicit skip_visual_4bit=False matches the legacy checkpoint and resumes cleanly.
+    s = run_experiment(rows, root, out, model_key="qwen3_vl_8b", prompt_preset="concise_tr",
+                       max_visual_tokens=1280, skip_visual_4bit=False, limit=2)
+    assert s["n_done"] == 2 and s["n_new"] == 1
+
+
+def test_load_backend_skips_visual_modules_and_sets_use_fast(monkeypatch):
+    import types
+
+    seen = {"bnb": [], "proc": [], "model": []}
+
+    fake_cuda = types.SimpleNamespace(
+        is_available=lambda: True,
+        get_device_capability=lambda idx: (7, 5),
+        get_device_name=lambda idx: "Tesla T4",
+        is_bf16_supported=lambda: True,
+        empty_cache=lambda: None,
+    )
+    fake_torch = types.SimpleNamespace(cuda=fake_cuda, float16="fp16", bfloat16="bf16", float32="fp32")
+
+    class FakeModel:
+        def eval(self):
+            return self
+
+    class FakeProc:
+        def __init__(self):
+            self.image_processor = types.SimpleNamespace(merge_size=2, size={"shortest_edge": 65536},
+                                                         max_pixels=0, min_pixels=0)
+
+    def fake_bnb(**kw):
+        seen["bnb"].append(kw)
+        return kw
+
+    def fake_from_pretrained(cls_name):
+        def _fn(model_id, **kw):
+            seen["model" if "Model" in cls_name or "Thinker" in cls_name else "proc"].append((cls_name, model_id, kw))
+            return FakeModel() if "Model" in cls_name or "Thinker" in cls_name else FakeProc()
+        return _fn
+
+    fake_tf = types.SimpleNamespace(
+        __version__="4.57.6",
+        BitsAndBytesConfig=fake_bnb,
+        Qwen2_5OmniThinkerForConditionalGeneration=types.SimpleNamespace(
+            from_pretrained=fake_from_pretrained("Qwen2_5OmniThinker")),
+        AutoModelForImageTextToText=types.SimpleNamespace(from_pretrained=fake_from_pretrained("AutoModel")),
+        Qwen2_5OmniProcessor=types.SimpleNamespace(from_pretrained=fake_from_pretrained("Qwen2_5OmniProcessor")),
+        AutoProcessor=types.SimpleNamespace(from_pretrained=fake_from_pretrained("AutoProcessor")),
+    )
+    monkeypatch.setitem(sys.modules, "torch", fake_torch)
+    monkeypatch.setitem(sys.modules, "transformers", fake_tf)
+    inference._MODEL_CACHE.clear()
+    try:
+        b1 = inference.load_backend(MODEL_PRESETS["qwen3_vl_8b"], max_visual_tokens=1280,
+                                    quantize_4bit=True, skip_visual_4bit=True)
+        assert seen["bnb"][-1]["llm_int8_skip_modules"] == ["visual", "lm_head"]
+        assert seen["proc"][-1][2]["use_fast"] is True
+        assert b1.info()["skip_visual_4bit"] is True
+
+        b2 = inference.load_backend(MODEL_PRESETS["qwen25_omni_3b"], max_visual_tokens=512,
+                                    quantize_4bit=True, skip_visual_4bit=False)
+        assert "llm_int8_skip_modules" not in seen["bnb"][-1]
+        assert seen["proc"][-1][2]["use_fast"] is True
+        assert b2.info()["skip_visual_4bit"] is False
+    finally:
+        inference._MODEL_CACHE.clear()

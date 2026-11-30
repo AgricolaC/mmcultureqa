@@ -26,11 +26,13 @@ from .prompts import OMNI_SYSTEM, prompt_parts
 
 FALLBACK_MAX_NEW_TOKENS = 32
 DEFAULT_MAX_RETRIES = 2
+VISUAL_SKIP_MODULES = ("visual", "lm_head")
 _CONFIG_KEYS = (
     "model_key",
     "prompt_preset",
     "max_visual_tokens",
     "quantize_4bit",
+    "skip_visual_4bit",
     "enable_thinking",
     "max_new_tokens",
     "few_shot_ids",
@@ -140,7 +142,8 @@ class _Backend:
         return out, grid
 
 
-def load_backend(spec: ModelSpec, *, max_visual_tokens: int, quantize_4bit: bool) -> _Backend:
+def load_backend(spec: ModelSpec, *, max_visual_tokens: int, quantize_4bit: bool,
+                 skip_visual_4bit: bool = True) -> _Backend:
     """Load (or reuse) the model and a processor capped at ``max_visual_tokens``."""
     import torch
     import transformers
@@ -151,16 +154,20 @@ def load_backend(spec: ModelSpec, *, max_visual_tokens: int, quantize_4bit: bool
     dtype_name = select_compute_dtype(major)
     dtype = getattr(torch, dtype_name)
     device_info = {"device": torch.cuda.get_device_name(0), "compute_capability": [major, minor],
-                   "bf16_supported_reported": bool(torch.cuda.is_bf16_supported()), "quantize_4bit": quantize_4bit}
+                   "bf16_supported_reported": bool(torch.cuda.is_bf16_supported()),
+                   "quantize_4bit": quantize_4bit, "skip_visual_4bit": skip_visual_4bit}
     max_pixels = visual_tokens_to_max_pixels(spec, max_visual_tokens)
 
-    key = (spec.model_id, quantize_4bit, dtype_name)
+    key = (spec.model_id, quantize_4bit, skip_visual_4bit, dtype_name)
     if key not in _MODEL_CACHE:
         release_models()
         quant = None
         if quantize_4bit:
-            quant = transformers.BitsAndBytesConfig(load_in_4bit=True, bnb_4bit_quant_type="nf4",
-                                                    bnb_4bit_compute_dtype=dtype, bnb_4bit_use_double_quant=True)
+            quant_kwargs = dict(load_in_4bit=True, bnb_4bit_quant_type="nf4",
+                                bnb_4bit_compute_dtype=dtype, bnb_4bit_use_double_quant=True)
+            if skip_visual_4bit:
+                quant_kwargs["llm_int8_skip_modules"] = list(VISUAL_SKIP_MODULES)
+            quant = transformers.BitsAndBytesConfig(**quant_kwargs)
         major_tf = tuple(int(x) for x in transformers.__version__.split(".")[:2])
         dtype_kw = {"dtype": dtype} if major_tf >= (4, 56) else {"torch_dtype": dtype}
         common = dict(device_map="auto", quantization_config=quant, attn_implementation="sdpa", **dtype_kw)
@@ -174,16 +181,18 @@ def load_backend(spec: ModelSpec, *, max_visual_tokens: int, quantize_4bit: bool
     (model,) = _MODEL_CACHE[key]
 
     if spec.loader == "qwen25_omni":
-        processor = transformers.Qwen2_5OmniProcessor.from_pretrained(spec.model_id, max_pixels=max_pixels)
+        processor = transformers.Qwen2_5OmniProcessor.from_pretrained(
+            spec.model_id, max_pixels=max_pixels, use_fast=True)
     else:
-        processor = transformers.AutoProcessor.from_pretrained(spec.model_id)
+        processor = transformers.AutoProcessor.from_pretrained(spec.model_id, use_fast=True)
         ip = processor.image_processor
         shortest = min(int((getattr(ip, "size", None) or {}).get("shortest_edge", 65536)), max_pixels)
         ip.size = {"longest_edge": max_pixels, "shortest_edge": shortest}
         for attr, value in (("max_pixels", max_pixels), ("min_pixels", shortest)):
             if hasattr(ip, attr):
                 setattr(ip, attr, value)
-    print(f"[inference] {spec.model_id} | dtype {dtype_name} | cc {major}.{minor} | "
+    vis_mode = f"skip={list(VISUAL_SKIP_MODULES)}" if (quantize_4bit and skip_visual_4bit) else f"4bit={quantize_4bit}"
+    print(f"[inference] {spec.model_id} | dtype {dtype_name} | cc {major}.{minor} | {vis_mode} | "
           f"bf16_supported() reports {device_info['bf16_supported_reported']} | "
           f"cap {max_visual_tokens} visual tokens = {max_pixels} px")
     return _Backend(spec, model, processor, dtype_name, device_info)
@@ -225,8 +234,8 @@ def _write_meta(path: Path, meta: dict) -> None:
 
 
 def run_experiment(rows: list[dict], media_root: Path, out_jsonl: Path, *, model_key: str, prompt_preset: str,
-                   max_visual_tokens: int, quantize_4bit: bool = True, max_new_tokens: int = 32,
-                   enable_thinking: bool = False, few_shot: list[dict] | None = None,
+                   max_visual_tokens: int, quantize_4bit: bool = True, skip_visual_4bit: bool = True,
+                   max_new_tokens: int = 32, enable_thinking: bool = False, few_shot: list[dict] | None = None,
                    few_shot_retriever=None, few_shot_k: int = 4, limit: int | None = None,
                    kill_sec_per_item: float | None = None, max_retries: int = DEFAULT_MAX_RETRIES) -> dict:
     """Answer ``rows`` (first ``limit``), appending one checkpoint record per item.
@@ -255,6 +264,7 @@ def run_experiment(rows: list[dict], media_root: Path, out_jsonl: Path, *, model
         "prompt_preset": prompt_preset,
         "max_visual_tokens": max_visual_tokens,
         "quantize_4bit": quantize_4bit,
+        "skip_visual_4bit": skip_visual_4bit,
         "enable_thinking": enable_thinking,
         "max_new_tokens": max_new_tokens,
         "few_shot_ids": few_shot_ids,
@@ -268,14 +278,19 @@ def run_experiment(rows: list[dict], media_root: Path, out_jsonl: Path, *, model
     out_jsonl, media_root = Path(out_jsonl), Path(media_root)
     done, dropped = load_checkpoint_jsonl(out_jsonl)
     for rec in done.values():
-        if any(rec.get(k) != config[k] for k in _CONFIG_KEYS if k in rec):
+        def _rec_val(k: str):
+            if k in rec:
+                return rec[k]
+            return False if k == "skip_visual_4bit" else config[k]
+        if any(_rec_val(k) != config[k] for k in _CONFIG_KEYS):
             raise ValueError(f"{out_jsonl} holds records from a different config "
-                             f"({ {k: rec.get(k) for k in _CONFIG_KEYS} } vs {config}); use a new file")
+                             f"({ {k: _rec_val(k) for k in _CONFIG_KEYS} } vs {config}); use a new file")
     todo = [r for r in selected if _needs_run(done.get(str(r["id"])), max_retries=max_retries)]
     print(f"[run] {out_jsonl.name}: {len(selected) - len(todo)} settled, {len(todo)} to run"
           + (f", {dropped} corrupt lines dropped" if dropped else ""))
 
-    backend = load_backend(spec, max_visual_tokens=max_visual_tokens, quantize_4bit=quantize_4bit) if todo else None
+    backend = (load_backend(spec, max_visual_tokens=max_visual_tokens, quantize_4bit=quantize_4bit,
+                            skip_visual_4bit=skip_visual_4bit) if todo else None)
     seconds: list[float] = []
     killed, diagnostic, max_tokens_seen = False, "", 0
     for i, row in enumerate(todo, 1):
