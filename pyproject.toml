@@ -1,0 +1,31 @@
+[build-system]
+requires = ["hatchling>=1.24"]
+build-backend = "hatchling.build"
+
+[project]
+name = "mmcqa-tr"
+version = "0.1.0"
+description = "qa_turkey_tr (MMCultureQA SemEval-2027 Task 6, Task 2) Colab T4 baseline and evaluation harness"
+readme = "README.md"
+requires-python = ">=3.10"
+# Core dependencies only. GPU/ML libraries (torch, transformers, bitsandbytes,
+# qwen-omni-utils, bert-score) are installed by the Colab notebook with pinned
+# versions and are imported lazily inside functions.
+dependencies = [
+    "Pillow>=10.0",
+    "pyarrow>=14.0",
+    "huggingface_hub>=0.23",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.0",
+    "nbformat>=5.9",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/mmcqa_tr"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra"
