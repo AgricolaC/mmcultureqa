@@ -1,0 +1,312 @@
+"""Model presets and the resumable VLM inference runner.
+
+``torch``, ``transformers``, ``bitsandbytes`` and ``qwen_omni_utils`` are imported only
+inside ``load_backend`` and the backend methods, so this module imports on a Mac
+without GPU wheels.
+
+Resolution budgets are given in *visual tokens* (merged patches), not raw pixels:
+Qwen2.5-Omni merges 2x2 14-px patches (28x28 px per token), Qwen3-VL / Qwen3.5 merge
+2x2 16-px patches (32x32 px per token), so ``512*28*28`` pixels means a different
+token budget on each family (plan-review A3). Every item logs ``image_grid_thw`` and
+the run raises if the cap was not applied.
+"""
+
+from __future__ import annotations
+
+import json
+import statistics
+import time
+from dataclasses import asdict, dataclass
+from pathlib import Path
+
+from .checkpoint import append_checkpoint_record, load_checkpoint_jsonl
+from .data import load_image_clean
+from .postprocess import clean_tr_answer, strip_think
+from .prompts import OMNI_SYSTEM, prompt_parts
+
+FALLBACK_MAX_NEW_TOKENS = 32
+_CONFIG_KEYS = ("model_key", "prompt_preset", "max_visual_tokens", "quantize_4bit", "enable_thinking")
+
+
+@dataclass(frozen=True)
+class ModelSpec:
+    model_id: str
+    patch_px: int                # pixels per side of one merged visual token
+    default_visual_tokens: int
+    high_res_visual_tokens: int
+    loader: str                  # "qwen25_omni" | "auto_vlm"
+    supports_thinking: bool
+
+
+MODEL_PRESETS: dict[str, ModelSpec] = {
+    "qwen25_omni_3b": ModelSpec("Qwen/Qwen2.5-Omni-3B", 28, 512, 1024, "qwen25_omni", False),
+    # default Colab Run 2
+    "qwen3_vl_8b": ModelSpec("Qwen/Qwen3-VL-8B-Instruct", 32, 512, 1280, "auto_vlm", False),
+    # opt-in; enable_thinking defaults to False; drop on Colab if > 15 s/item or OOM in the smoke test
+    "qwen35_9b": ModelSpec("Qwen/Qwen3.5-9B", 32, 512, 1280, "auto_vlm", True),
+    # Heron target, not for a T4
+    "qwen35_35b_a3b": ModelSpec("Qwen/Qwen3.5-35B-A3B", 32, 768, 1536, "auto_vlm", True),
+}
+
+
+def visual_tokens_to_max_pixels(spec: ModelSpec, max_visual_tokens: int) -> int:
+    """Pixel cap that yields at most ``max_visual_tokens`` merged tokens for ``spec``."""
+    return max_visual_tokens * spec.patch_px ** 2
+
+
+def visual_tokens_from_grid(grid_thw: list[list[int]], merge_size: int = 2) -> int:
+    """Merged visual tokens implied by ``image_grid_thw`` (``t*h*w / merge_size**2`` per image)."""
+    return sum(t * h * w // merge_size ** 2 for t, h, w in grid_thw)
+
+
+def select_compute_dtype(major_cc: int | None, *, force_fp16_on_turing: bool = True) -> str:
+    """``float16`` on pre-Ampere GPUs (T4 is sm_75), ``bfloat16`` on Ampere+, ``float32`` on CPU.
+
+    ``force_fp16_on_turing=False`` reproduces the official code, which picks bf16 whenever
+    ``torch.cuda.is_bf16_supported()`` is true, even where bf16 is only emulated.
+    """
+    if major_cc is None:
+        return "float32"
+    if major_cc < 8 and force_fp16_on_turing:
+        return "float16"
+    return "bfloat16"
+
+
+# ----------------------------------------------------------------------------- GPU backend (lazy imports)
+_MODEL_CACHE: dict[tuple, tuple] = {}
+
+
+def _library_versions() -> dict:
+    from importlib import metadata
+
+    versions = {}
+    for dist in ("torch", "transformers", "bitsandbytes", "accelerate", "qwen-omni-utils"):
+        try:
+            versions[dist] = metadata.version(dist)
+        except metadata.PackageNotFoundError:
+            versions[dist] = None
+    return versions
+
+
+class _Backend:
+    def __init__(self, spec: ModelSpec, model, processor, dtype_name: str, device_info: dict):
+        self.spec, self.model, self.processor = spec, model, processor
+        self.dtype_name, self.device_info = dtype_name, device_info
+        self.merge_size = int(getattr(processor.image_processor, "merge_size", 2))
+
+    def info(self) -> dict:
+        return {**_library_versions(), "dtype": self.dtype_name, "model_id": self.spec.model_id,
+                "loader": self.spec.loader, **self.device_info}
+
+    def generate(self, image, parts: list[str], *, enable_thinking: bool, max_new_tokens: int):
+        import torch
+
+        content = [{"type": "image", "image": image}] + [{"type": "text", "text": t} for t in parts]
+        with torch.no_grad():
+            if self.spec.loader == "qwen25_omni":
+                from qwen_omni_utils import process_mm_info
+
+                conversation = [{"role": "system", "content": [{"type": "text", "text": OMNI_SYSTEM}]},
+                                {"role": "user", "content": content}]
+                text = self.processor.apply_chat_template(conversation, add_generation_prompt=True, tokenize=False)
+                audios, images, videos = process_mm_info(conversation, use_audio_in_video=False)
+                inputs = self.processor(text=text, audio=audios, images=images, videos=videos,
+                                        return_tensors="pt", padding=True, use_audio_in_video=False)
+                inputs = inputs.to(self.model.device).to(self.model.dtype)  # casts float tensors only
+            else:
+                messages = [{"role": "user", "content": [{"type": "image"}] + content[1:]}]
+                kwargs = {"enable_thinking": enable_thinking} if self.spec.supports_thinking else {}
+                text = self.processor.apply_chat_template(messages, add_generation_prompt=True, tokenize=False,
+                                                          **kwargs)
+                inputs = self.processor(text=[text], images=[image], return_tensors="pt", padding=True)
+                inputs = inputs.to(self.model.device)
+                inputs["pixel_values"] = inputs["pixel_values"].to(getattr(torch, self.dtype_name))
+            grid = inputs["image_grid_thw"].tolist()
+            generated = self.model.generate(**inputs, do_sample=False, max_new_tokens=max_new_tokens)
+            out = self.processor.batch_decode(generated[:, inputs["input_ids"].shape[1]:], skip_special_tokens=True,
+                                              clean_up_tokenization_spaces=False)[0]
+        del inputs, generated
+        torch.cuda.empty_cache()  # avoids a slow creep to OOM over a long run
+        return out, grid
+
+
+def load_backend(spec: ModelSpec, *, max_visual_tokens: int, quantize_4bit: bool) -> _Backend:
+    """Load (or reuse) the model and a processor capped at ``max_visual_tokens``."""
+    import torch
+    import transformers
+
+    if not torch.cuda.is_available():
+        raise RuntimeError("No GPU. Runtime -> Change runtime type -> T4 GPU.")
+    major, minor = torch.cuda.get_device_capability(0)
+    dtype_name = select_compute_dtype(major)
+    dtype = getattr(torch, dtype_name)
+    device_info = {"device": torch.cuda.get_device_name(0), "compute_capability": [major, minor],
+                   "bf16_supported_reported": bool(torch.cuda.is_bf16_supported()), "quantize_4bit": quantize_4bit}
+    max_pixels = visual_tokens_to_max_pixels(spec, max_visual_tokens)
+
+    key = (spec.model_id, quantize_4bit, dtype_name)
+    if key not in _MODEL_CACHE:
+        release_models()
+        quant = None
+        if quantize_4bit:
+            quant = transformers.BitsAndBytesConfig(load_in_4bit=True, bnb_4bit_quant_type="nf4",
+                                                    bnb_4bit_compute_dtype=dtype, bnb_4bit_use_double_quant=True)
+        major_tf = tuple(int(x) for x in transformers.__version__.split(".")[:2])
+        dtype_kw = {"dtype": dtype} if major_tf >= (4, 56) else {"torch_dtype": dtype}
+        common = dict(device_map="auto", quantization_config=quant, attn_implementation="sdpa", **dtype_kw)
+        if spec.loader == "qwen25_omni":
+            # the thinker alone produces text; this skips the speech decoder (official notebook cell 8)
+            model = transformers.Qwen2_5OmniThinkerForConditionalGeneration.from_pretrained(spec.model_id, **common)
+        else:
+            model = transformers.AutoModelForImageTextToText.from_pretrained(spec.model_id, **common)
+        model.eval()
+        _MODEL_CACHE[key] = (model,)
+    (model,) = _MODEL_CACHE[key]
+
+    if spec.loader == "qwen25_omni":
+        processor = transformers.Qwen2_5OmniProcessor.from_pretrained(spec.model_id, max_pixels=max_pixels)
+    else:
+        processor = transformers.AutoProcessor.from_pretrained(spec.model_id)
+        ip = processor.image_processor
+        shortest = min(int((getattr(ip, "size", None) or {}).get("shortest_edge", 65536)), max_pixels)
+        ip.size = {"longest_edge": max_pixels, "shortest_edge": shortest}
+        for attr, value in (("max_pixels", max_pixels), ("min_pixels", shortest)):
+            if hasattr(ip, attr):
+                setattr(ip, attr, value)
+    print(f"[inference] {spec.model_id} | dtype {dtype_name} | cc {major}.{minor} | "
+          f"bf16_supported() reports {device_info['bf16_supported_reported']} | "
+          f"cap {max_visual_tokens} visual tokens = {max_pixels} px")
+    return _Backend(spec, model, processor, dtype_name, device_info)
+
+
+def release_models() -> None:
+    """Drop cached models and free GPU memory (call before switching model families)."""
+    _MODEL_CACHE.clear()
+    import gc
+
+    gc.collect()
+    try:
+        import torch
+
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+    except ImportError:
+        pass
+
+
+# ----------------------------------------------------------------------------- runner
+def _needs_run(record: dict | None) -> bool:
+    return record is None or bool(record.get("error")) or not str(record.get("raw_answer", "")).strip()
+
+
+def _write_meta(path: Path, meta: dict) -> None:
+    path.write_text(json.dumps(meta, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+
+def run_experiment(rows: list[dict], media_root: Path, out_jsonl: Path, *, model_key: str, prompt_preset: str,
+                   max_visual_tokens: int, quantize_4bit: bool = True, max_new_tokens: int = 32,
+                   enable_thinking: bool = False, few_shot: list[dict] | None = None, limit: int | None = None,
+                   kill_sec_per_item: float | None = None) -> dict:
+    """Answer ``rows`` (first ``limit``), appending one checkpoint record per item.
+
+    Resumes from ``out_jsonl`` (retrying errored or empty items) and refuses to mix a
+    different config into an existing checkpoint. Each record keeps ``raw_output``,
+    ``raw_answer`` (after ``</think>``), ``clean_answer``, ``image_grid_thw``,
+    ``visual_tokens`` and ``seconds``. A truncated ``<think>`` triggers one short
+    ``enable_thinking=False`` pass. With ``kill_sec_per_item`` the run stops early when
+    the mean s/item (first item excluded as warm-up) exceeds it, or on CUDA OOM, and
+    reports ``killed``/``diagnostic``. Run metadata goes to ``<out_jsonl>.meta.json``.
+    """
+    spec = MODEL_PRESETS[model_key]
+    if enable_thinking and not spec.supports_thinking:
+        raise ValueError(f"{model_key} is not a thinking model; enable_thinking must be False")
+    if max_visual_tokens <= 0:
+        raise ValueError("max_visual_tokens must be positive")
+    config = {"model_key": model_key, "prompt_preset": prompt_preset, "max_visual_tokens": max_visual_tokens,
+              "quantize_4bit": quantize_4bit, "enable_thinking": enable_thinking}
+    selected = rows[:limit] if limit else list(rows)
+    if selected:
+        prompt_parts(selected[0]["question"], prompt_preset, few_shot=few_shot)  # fail fast on a bad preset
+
+    out_jsonl, media_root = Path(out_jsonl), Path(media_root)
+    done, dropped = load_checkpoint_jsonl(out_jsonl)
+    for rec in done.values():
+        if any(rec.get(k) != config[k] for k in _CONFIG_KEYS if k in rec):
+            raise ValueError(f"{out_jsonl} holds records from a different config "
+                             f"({ {k: rec.get(k) for k in _CONFIG_KEYS} } vs {config}); use a new file")
+    todo = [r for r in selected if _needs_run(done.get(str(r["id"])))]
+    print(f"[run] {out_jsonl.name}: {len(selected) - len(todo)} done, {len(todo)} to run"
+          + (f", {dropped} corrupt lines dropped" if dropped else ""))
+
+    backend = load_backend(spec, max_visual_tokens=max_visual_tokens, quantize_4bit=quantize_4bit) if todo else None
+    seconds: list[float] = []
+    killed, diagnostic, max_tokens_seen = False, "", 0
+    for i, row in enumerate(todo, 1):
+        t0 = time.perf_counter()
+        raw, grid, error = "", None, None
+        truncated = fallback = False
+        answer = ""
+        try:
+            image = load_image_clean(media_root / row["image"])
+            parts = prompt_parts(row["question"], prompt_preset, few_shot=few_shot)
+            raw, grid = backend.generate(image, parts, enable_thinking=enable_thinking, max_new_tokens=max_new_tokens)
+            if spec.supports_thinking:
+                answer, truncated = strip_think(raw)
+                truncated = truncated or (enable_thinking and "</think>" not in raw)
+            else:
+                answer = raw.strip()
+            if truncated:
+                retry, grid = backend.generate(image, parts, enable_thinking=False,
+                                               max_new_tokens=FALLBACK_MAX_NEW_TOKENS)
+                answer, fallback = strip_think(retry)[0], True
+        except Exception as exc:  # noqa: BLE001 - one bad item must not end the run
+            error = f"{type(exc).__name__}: {str(exc)[:300]}"
+            print(f"  [{str(row['id'])[:12]}] {error}")
+        elapsed = time.perf_counter() - t0
+        tokens = visual_tokens_from_grid(grid, backend.merge_size) if grid else None
+        if tokens is not None and tokens > max_visual_tokens:
+            raise RuntimeError(f"visual-token cap not applied: image_grid_thw={grid} gives {tokens} tokens "
+                               f"> {max_visual_tokens} for {spec.model_id}; fix the processor size settings")
+        max_tokens_seen = max(max_tokens_seen, tokens or 0)
+        append_checkpoint_record(out_jsonl, {
+            "id": str(row["id"]), "raw_output": raw, "raw_answer": answer, "clean_answer": clean_tr_answer(answer),
+            "truncated_think": truncated, "think_fallback": fallback, "image_grid_thw": grid,
+            "visual_tokens": tokens, "seconds": round(elapsed, 3), "error": error, **config,
+        })
+        seconds.append(elapsed)
+        if i % 10 == 0 or i == len(todo):
+            rate = statistics.mean(seconds)
+            print(f"  {i}/{len(todo)}  {rate:.1f} s/item  eta {(len(todo) - i) * rate / 60:.0f} min", flush=True)
+        if kill_sec_per_item is not None:
+            if error and "out of memory" in error.lower():
+                killed, diagnostic = True, f"killed: CUDA out of memory on item {i} ({error})"
+            timed = seconds[1:]
+            if len(timed) >= 2 and statistics.mean(timed) > kill_sec_per_item:
+                killed = True
+                diagnostic = (f"killed: {statistics.mean(timed):.2f} s/item over {len(timed)} timed items "
+                              f"exceeds the {kill_sec_per_item} s/item kill criterion for {spec.model_id}")
+            if killed:
+                print(f"[run] {diagnostic}")
+                break
+
+    records, _ = load_checkpoint_jsonl(out_jsonl)
+    selected_ids = {str(r["id"]) for r in selected}
+    records = {k: v for k, v in records.items() if k in selected_ids}
+    item_secs = [float(r["seconds"]) for r in records.values() if r.get("seconds") is not None]
+    sec_per_item = statistics.median(item_secs) if item_secs else None
+    meta = {
+        **config, "model_id": spec.model_id, "spec": asdict(spec), "max_new_tokens": max_new_tokens,
+        "max_pixels": visual_tokens_to_max_pixels(spec, max_visual_tokens), "n_selected": len(selected),
+        "n_done": sum(1 for r in records.values() if not _needs_run(r)), "n_new": len(seconds),
+        "n_errors": sum(1 for r in records.values() if r.get("error")),
+        "n_think_fallback": sum(1 for r in records.values() if r.get("think_fallback")),
+        "max_visual_tokens_seen": max([r.get("visual_tokens") or 0 for r in records.values()] + [max_tokens_seen]),
+        "sec_per_item_median": sec_per_item, "killed": killed, "diagnostic": diagnostic,
+        "projected_hours": {str(n): (round(n * sec_per_item / 3600, 2) if sec_per_item else None)
+                            for n in (330, 998, 985)},
+        "backend": backend.info() if backend else None, "few_shot_ids": [r["id"] for r in few_shot or []],
+        "timestamp": time.strftime("%Y-%m-%dT%H:%M:%S"),
+    }
+    _write_meta(out_jsonl.with_suffix(".meta.json"), meta)
+    return {**meta, "records": records}
+

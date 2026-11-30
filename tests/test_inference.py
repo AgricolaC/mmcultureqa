@@ -1,0 +1,251 @@
+import json
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+import pytest
+from PIL import Image
+
+from mmcqa_tr import inference
+from mmcqa_tr.checkpoint import load_checkpoint_jsonl
+from mmcqa_tr.inference import (
+    MODEL_PRESETS,
+    ModelSpec,
+    run_experiment,
+    select_compute_dtype,
+    visual_tokens_from_grid,
+    visual_tokens_to_max_pixels,
+)
+
+HEAVY = ["torch", "transformers", "bitsandbytes", "bert_score", "qwen_omni_utils", "accelerate"]
+
+
+# ----------------------------------------------------------------------------- lazy imports
+def test_importing_every_module_pulls_no_ml_library(tmp_path):
+    # Sentinel packages that fail loudly if anything imports them at module import time.
+    for name in HEAVY:
+        (tmp_path / name).mkdir()
+        (tmp_path / name / "__init__.py").write_text(f"raise ImportError('{name} imported eagerly')\n")
+    code = ("import sys, mmcqa_tr, mmcqa_tr.postprocess, mmcqa_tr.data, mmcqa_tr.prompts, "
+            "mmcqa_tr.checkpoint, mmcqa_tr.eval_utils, mmcqa_tr.inference\n"
+            f"print([m for m in {HEAVY!r} if m in sys.modules])")
+    proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True,
+                          env={"PYTHONPATH": str(tmp_path), "PATH": ""}, check=False)
+    assert proc.returncode == 0, proc.stderr
+    assert proc.stdout.strip() == "[]"
+
+
+# ----------------------------------------------------------------------------- pure helpers
+def test_visual_tokens_to_max_pixels_differs_by_patch_size():
+    assert visual_tokens_to_max_pixels(MODEL_PRESETS["qwen25_omni_3b"], 512) == 512 * 28 * 28 == 401_408
+    assert visual_tokens_to_max_pixels(MODEL_PRESETS["qwen3_vl_8b"], 512) == 512 * 32 * 32 == 524_288
+
+
+def test_visual_tokens_from_grid():
+    assert visual_tokens_from_grid([[1, 36, 50]]) == 450
+    assert visual_tokens_from_grid([[1, 36, 50]], merge_size=1) == 1800
+    assert visual_tokens_from_grid([[1, 4, 4], [1, 2, 2]]) == 5
+
+
+@pytest.mark.parametrize(("cc", "expected"), [(7, "float16"), (6, "float16"), (8, "bfloat16"), (9, "bfloat16"),
+                                              (None, "float32")])
+def test_select_compute_dtype(cc, expected):
+    assert select_compute_dtype(cc) == expected
+
+
+def test_select_compute_dtype_without_turing_guard_reproduces_official_bf16():
+    assert select_compute_dtype(7, force_fp16_on_turing=False) == "bfloat16"
+
+
+def test_model_presets():
+    assert set(MODEL_PRESETS) == {"qwen25_omni_3b", "qwen3_vl_8b", "qwen35_9b", "qwen35_35b_a3b"}
+    omni, vl, q9, q35 = (MODEL_PRESETS[k] for k in ("qwen25_omni_3b", "qwen3_vl_8b", "qwen35_9b", "qwen35_35b_a3b"))
+    assert isinstance(omni, ModelSpec)
+    assert (omni.model_id, omni.patch_px, omni.default_visual_tokens, omni.high_res_visual_tokens, omni.loader,
+            omni.supports_thinking) == ("Qwen/Qwen2.5-Omni-3B", 28, 512, 1024, "qwen25_omni", False)
+    assert (vl.model_id, vl.patch_px, vl.default_visual_tokens, vl.high_res_visual_tokens, vl.loader,
+            vl.supports_thinking) == ("Qwen/Qwen3-VL-8B-Instruct", 32, 512, 1280, "auto_vlm", False)
+    assert (q9.model_id, q9.patch_px, q9.loader, q9.supports_thinking) == ("Qwen/Qwen3.5-9B", 32, "auto_vlm", True)
+    assert (q35.model_id, q35.default_visual_tokens, q35.high_res_visual_tokens, q35.supports_thinking) == (
+        "Qwen/Qwen3.5-35B-A3B", 768, 1536, True)
+
+
+# ----------------------------------------------------------------------------- run_experiment with a fake model
+class FakeBackend:
+    def __init__(self, replies=None, grid=((1, 20, 20),), delay=0.0, fail_ids=()):
+        self.replies = replies or {}
+        self.grid = [list(g) for g in grid]
+        self.delay = delay
+        self.fail_ids = set(fail_ids)
+        self.calls = []
+        self.merge_size = 2
+
+    def generate(self, image, parts, *, enable_thinking, max_new_tokens):
+        assert image.mode == "RGB"
+        qid = parts[-2]
+        self.calls.append((qid, enable_thinking, max_new_tokens))
+        time.sleep(self.delay)
+        if qid in self.fail_ids:
+            raise RuntimeError("CUDA out of memory" if qid == "oom" else "boom")
+        reply = self.replies.get((qid, enable_thinking), self.replies.get(qid, "tuğla."))
+        return reply, self.grid
+
+    def info(self):
+        return {"torch": "fake", "transformers": "fake", "dtype": "float16", "compute_capability": [7, 5]}
+
+
+@pytest.fixture
+def media(tmp_path):
+    root = tmp_path / "media"
+    (root / "images").mkdir(parents=True)
+    rows = []
+    for i in range(6):
+        Image.new("L", (32, 16)).save(root / "images" / f"r{i}.jpg")
+        rows.append({"id": f"r{i}", "image": f"images/r{i}.jpg", "question": f"r{i}", "answer": "Tuğla"})
+    return root, rows
+
+
+def _use(monkeypatch, backend):
+    loads = []
+
+    def fake_load(spec, *, max_visual_tokens, quantize_4bit):
+        loads.append((spec.model_id, max_visual_tokens, quantize_4bit))
+        return backend
+
+    monkeypatch.setattr(inference, "load_backend", fake_load)
+    return loads
+
+
+def test_run_experiment_writes_raw_and_clean_and_meta(media, tmp_path, monkeypatch):
+    root, rows = media
+    backend = FakeBackend()
+    loads = _use(monkeypatch, backend)
+    out = tmp_path / "runs" / "run0.jsonl"
+    summary = run_experiment(rows, root, out, model_key="qwen25_omni_3b", prompt_preset="official_notebook",
+                             max_visual_tokens=512, limit=4)
+    assert loads == [("Qwen/Qwen2.5-Omni-3B", 512, True)]
+    records, dropped = load_checkpoint_jsonl(out)
+    assert dropped == 0 and sorted(records) == ["r0", "r1", "r2", "r3"]
+    rec = records["r0"]
+    assert rec["raw_answer"] == "tuğla." and rec["clean_answer"] == "Tuğla"
+    assert rec["visual_tokens"] == 100 and rec["image_grid_thw"] == [[1, 20, 20]]
+    assert rec["model_key"] == "qwen25_omni_3b" and rec["prompt_preset"] == "official_notebook"
+    assert backend.calls[0] == ("r0", False, 32)
+    meta = json.loads(out.with_suffix(".meta.json").read_text(encoding="utf-8"))
+    assert meta["n_done"] == 4 and meta["n_errors"] == 0 and not meta["killed"]
+    assert meta["backend"]["dtype"] == "float16"
+    assert meta["max_visual_tokens_seen"] == 100
+    assert summary["n_done"] == 4 and set(summary["records"]) == {"r0", "r1", "r2", "r3"}
+
+
+def test_run_experiment_resumes_and_retries_failures(media, tmp_path, monkeypatch):
+    root, rows = media
+    out = tmp_path / "run.jsonl"
+    _use(monkeypatch, FakeBackend(fail_ids={"r2"}))
+    first = run_experiment(rows, root, out, model_key="qwen25_omni_3b", prompt_preset="concise_tr",
+                           max_visual_tokens=512)
+    assert first["n_errors"] == 1
+    assert load_checkpoint_jsonl(out)[0]["r2"]["error"].startswith("RuntimeError")
+    backend = FakeBackend()
+    _use(monkeypatch, backend)
+    second = run_experiment(rows, root, out, model_key="qwen25_omni_3b", prompt_preset="concise_tr",
+                            max_visual_tokens=512)
+    assert [c[0] for c in backend.calls] == ["r2"]
+    assert second["n_new"] == 1 and second["n_errors"] == 0
+    assert load_checkpoint_jsonl(out)[0]["r2"]["clean_answer"] == "Tuğla"
+
+
+def test_run_experiment_skips_model_load_when_complete(media, tmp_path, monkeypatch):
+    root, rows = media
+    out = tmp_path / "run.jsonl"
+    _use(monkeypatch, FakeBackend())
+    run_experiment(rows, root, out, model_key="qwen25_omni_3b", prompt_preset="concise_tr", max_visual_tokens=512)
+    loads = _use(monkeypatch, FakeBackend())
+    summary = run_experiment(rows, root, out, model_key="qwen25_omni_3b", prompt_preset="concise_tr",
+                             max_visual_tokens=512)
+    assert loads == [] and summary["n_new"] == 0 and summary["n_done"] == 6
+
+
+def test_run_experiment_refuses_to_mix_configs_in_one_checkpoint(media, tmp_path, monkeypatch):
+    root, rows = media
+    out = tmp_path / "run.jsonl"
+    _use(monkeypatch, FakeBackend())
+    run_experiment(rows, root, out, model_key="qwen25_omni_3b", prompt_preset="concise_tr", max_visual_tokens=512,
+                   limit=2)
+    with pytest.raises(ValueError, match="different config"):
+        run_experiment(rows, root, out, model_key="qwen25_omni_3b", prompt_preset="concise_tr",
+                       max_visual_tokens=1024)
+
+
+def test_run_experiment_think_fallback(media, tmp_path, monkeypatch):
+    root, rows = media
+    backend = FakeBackend(replies={
+        ("r0", True): "<think>uzun uzun düşünüyorum ve",   # truncated: no </think>
+        ("r0", False): "ahşap",
+        ("r1", True): "düşündüm</think>\n\n2.",
+    })
+    _use(monkeypatch, backend)
+    out = tmp_path / "think.jsonl"
+    summary = run_experiment(rows, root, out, model_key="qwen35_9b", prompt_preset="concise_tr",
+                             max_visual_tokens=512, enable_thinking=True, max_new_tokens=256, limit=2)
+    records = load_checkpoint_jsonl(out)[0]
+    assert records["r0"]["truncated_think"] and records["r0"]["think_fallback"]
+    assert records["r0"]["clean_answer"] == "Ahşap"
+    assert ("r0", False, inference.FALLBACK_MAX_NEW_TOKENS) in backend.calls
+    assert records["r1"]["raw_answer"] == "2." and records["r1"]["clean_answer"] == "2"
+    assert not records["r1"]["think_fallback"]
+    assert summary["n_think_fallback"] == 1
+
+
+def test_run_experiment_rejects_thinking_on_non_reasoning_model(media, tmp_path, monkeypatch):
+    root, rows = media
+    _use(monkeypatch, FakeBackend())
+    with pytest.raises(ValueError, match="thinking"):
+        run_experiment(rows, root, tmp_path / "x.jsonl", model_key="qwen3_vl_8b", prompt_preset="concise_tr",
+                       max_visual_tokens=512, enable_thinking=True)
+
+
+def test_run_experiment_kill_criterion_aborts_slow_smoke_run(media, tmp_path, monkeypatch):
+    root, rows = media
+    _use(monkeypatch, FakeBackend(delay=0.05))
+    out = tmp_path / "slow.jsonl"
+    summary = run_experiment(rows, root, out, model_key="qwen35_9b", prompt_preset="concise_tr",
+                             max_visual_tokens=512, kill_sec_per_item=0.01)
+    assert summary["killed"]
+    assert "s/item" in summary["diagnostic"]
+    assert summary["n_done"] < len(rows)
+
+
+def test_run_experiment_kill_criterion_on_oom(media, tmp_path, monkeypatch):
+    root, rows = media
+    rows[0]["question"] = "oom"
+    _use(monkeypatch, FakeBackend(fail_ids={"oom"}))
+    summary = run_experiment(rows, root, tmp_path / "oom.jsonl", model_key="qwen35_9b", prompt_preset="concise_tr",
+                             max_visual_tokens=512, kill_sec_per_item=15.0)
+    assert summary["killed"] and "out of memory" in summary["diagnostic"]
+
+
+def test_run_experiment_raises_when_visual_token_cap_not_applied(media, tmp_path, monkeypatch):
+    root, rows = media
+    _use(monkeypatch, FakeBackend(grid=((1, 64, 64),)))  # 1024 merged tokens > 512 cap
+    out = tmp_path / "cap.jsonl"
+    with pytest.raises(RuntimeError, match="visual-token cap"):
+        run_experiment(rows, root, out, model_key="qwen3_vl_8b", prompt_preset="concise_tr", max_visual_tokens=512)
+    assert load_checkpoint_jsonl(out)[0] == {}
+
+
+def test_run_experiment_fewshot_preset_passes_exemplars(media, tmp_path, monkeypatch):
+    root, rows = media
+    seen = []
+
+    class Recording(FakeBackend):
+        def generate(self, image, parts, **kw):
+            seen.append(parts)
+            return super().generate(image, parts, **kw)
+
+    _use(monkeypatch, Recording())
+    shots = [{"id": "t", "question": "Kaç?", "answer": "2"}]
+    run_experiment(rows, root, tmp_path / "fs.jsonl", model_key="qwen3_vl_8b", prompt_preset="concise_tr_fewshot",
+                   max_visual_tokens=1280, few_shot=shots, limit=1)
+    assert seen[0][0].startswith("Örnek") and "Soru: Kaç?\nCevap: 2" in seen[0][0]
