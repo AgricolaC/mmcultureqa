@@ -34,6 +34,7 @@ _CONFIG_KEYS = (
     "enable_thinking",
     "max_new_tokens",
     "few_shot_ids",
+    "retriever_id",
 )
 
 
@@ -225,19 +226,18 @@ def _write_meta(path: Path, meta: dict) -> None:
 
 def run_experiment(rows: list[dict], media_root: Path, out_jsonl: Path, *, model_key: str, prompt_preset: str,
                    max_visual_tokens: int, quantize_4bit: bool = True, max_new_tokens: int = 32,
-                   enable_thinking: bool = False, few_shot: list[dict] | None = None, limit: int | None = None,
+                   enable_thinking: bool = False, few_shot: list[dict] | None = None,
+                   few_shot_retriever=None, few_shot_k: int = 4, limit: int | None = None,
                    kill_sec_per_item: float | None = None, max_retries: int = DEFAULT_MAX_RETRIES) -> dict:
     """Answer ``rows`` (first ``limit``), appending one checkpoint record per item.
 
     Resumes from ``out_jsonl`` (retrying errored or empty items up to ``max_retries``
     total attempts so a deterministic failure cannot block export forever) and refuses to
-    mix a different config into an existing checkpoint. Each record keeps ``raw_output``,
-    ``raw_answer`` (after ``</think>``), ``clean_answer``, ``attempts``,
-    ``image_grid_thw``, ``visual_tokens`` and ``seconds``. A truncated ``<think>``
-    triggers one short ``enable_thinking=False`` pass. With ``kill_sec_per_item`` the run
-    stops early when the mean s/item (first item excluded as warm-up) exceeds it, or on
-    CUDA OOM, and reports ``killed``/``diagnostic``. Run metadata goes to
-    ``<out_jsonl>.meta.json``.
+    mix a different config into an existing checkpoint. Pass either static ``few_shot``
+    exemplars or a per-item ``few_shot_retriever`` (e.g. ``QuestionTemplateRetriever``)
+    for few-shot presets. Each record keeps ``raw_output``, ``raw_answer`` (after
+    ``</think>``), ``clean_answer``, ``attempts``, ``exemplar_ids``, ``image_grid_thw``,
+    ``visual_tokens`` and ``seconds``.
     """
     spec = MODEL_PRESETS[model_key]
     if enable_thinking and not spec.supports_thinking:
@@ -246,7 +246,10 @@ def run_experiment(rows: list[dict], media_root: Path, out_jsonl: Path, *, model
         raise ValueError("max_visual_tokens must be positive")
     if max_retries <= 0:
         raise ValueError("max_retries must be positive")
+    if few_shot and few_shot_retriever is not None:
+        raise ValueError("pass either static few_shot or few_shot_retriever, not both")
     few_shot_ids = [str(r["id"]) for r in few_shot or []]
+    retriever_id = f"{few_shot_retriever.fingerprint}:k={few_shot_k}" if few_shot_retriever is not None else None
     config = {
         "model_key": model_key,
         "prompt_preset": prompt_preset,
@@ -255,10 +258,12 @@ def run_experiment(rows: list[dict], media_root: Path, out_jsonl: Path, *, model
         "enable_thinking": enable_thinking,
         "max_new_tokens": max_new_tokens,
         "few_shot_ids": few_shot_ids,
+        "retriever_id": retriever_id,
     }
     selected = rows[:limit] if limit else list(rows)
     if selected:
-        prompt_parts(selected[0]["question"], prompt_preset, few_shot=few_shot)  # fail fast on a bad preset
+        probe_shots = few_shot_retriever.retrieve(selected[0], k=few_shot_k) if few_shot_retriever is not None else few_shot
+        prompt_parts(selected[0]["question"], prompt_preset, few_shot=probe_shots)  # fail fast on a bad preset
 
     out_jsonl, media_root = Path(out_jsonl), Path(media_root)
     done, dropped = load_checkpoint_jsonl(out_jsonl)
@@ -278,10 +283,13 @@ def run_experiment(rows: list[dict], media_root: Path, out_jsonl: Path, *, model
         raw, grid, error = "", None, None
         truncated = fallback = False
         answer = ""
+        exemplar_ids: list[str] = []
         prev_attempts = int((done.get(str(row["id"])) or {}).get("attempts", 0))
         try:
             image = load_image_clean(media_root / row["image"])
-            parts = prompt_parts(row["question"], prompt_preset, few_shot=few_shot)
+            row_shots = few_shot_retriever.retrieve(row, k=few_shot_k) if few_shot_retriever is not None else few_shot
+            exemplar_ids = [str(r["id"]) for r in row_shots or []]
+            parts = prompt_parts(row["question"], prompt_preset, few_shot=row_shots)
             raw, grid = backend.generate(image, parts, enable_thinking=enable_thinking, max_new_tokens=max_new_tokens)
             if spec.supports_thinking:
                 answer, truncated = strip_think(raw)
@@ -303,8 +311,9 @@ def run_experiment(rows: list[dict], media_root: Path, out_jsonl: Path, *, model
         max_tokens_seen = max(max_tokens_seen, tokens or 0)
         append_checkpoint_record(out_jsonl, {
             "id": str(row["id"]), "raw_output": raw, "raw_answer": answer, "clean_answer": clean_tr_answer(answer),
-            "attempts": prev_attempts + 1, "truncated_think": truncated, "think_fallback": fallback,
-            "image_grid_thw": grid, "visual_tokens": tokens, "seconds": round(elapsed, 3), "error": error, **config,
+            "attempts": prev_attempts + 1, "exemplar_ids": exemplar_ids, "truncated_think": truncated,
+            "think_fallback": fallback, "image_grid_thw": grid, "visual_tokens": tokens,
+            "seconds": round(elapsed, 3), "error": error, **config,
         })
         seconds.append(elapsed)
         if i % 10 == 0 or i == len(todo):

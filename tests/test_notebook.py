@@ -95,6 +95,8 @@ def test_config_and_hygiene_switches(nb):
     assert "transformers>=5.0,<6" in src
     assert "https://{_token}@" not in src
     assert "heldout_recs" in src
+    assert "QuestionTemplateRetriever" in src
+    assert "vlmeval_en_tr" in src and "concise_tr_clean" in src and "dynamic_fewshot_tr" in src
 
 
 def test_ablation_ladder_is_one_factor_at_a_time(nb):

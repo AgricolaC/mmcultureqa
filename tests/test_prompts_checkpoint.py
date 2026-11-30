@@ -17,7 +17,26 @@ SHOTS = [
 
 # ----------------------------------------------------------------------------- prompts
 def test_presets_present():
-    assert set(PROMPT_PRESETS) == {"official_notebook", "official_tr", "concise_tr", "concise_tr_fewshot"}
+    assert set(PROMPT_PRESETS) == {
+        "official_notebook",
+        "official_tr",
+        "concise_tr",
+        "concise_tr_fewshot",
+        "vlmeval_en_tr",
+        "concise_tr_clean",
+        "dynamic_fewshot_tr",
+    }
+
+
+def test_new_clean_and_vlmeval_presets():
+    en_parts = prompt_parts(Q, "vlmeval_en_tr")
+    assert en_parts[0] == Q and "single word or short phrase" in en_parts[1]
+    tr_parts = prompt_parts(Q, "concise_tr_clean")
+    assert tr_parts[0] == Q and "rakamlarla" in tr_parts[1] and "ör." not in tr_parts[1]
+    dyn_parts = prompt_parts(Q, "dynamic_fewshot_tr", few_shot=SHOTS)
+    assert dyn_parts[1:] == tr_parts and dyn_parts[0].startswith("Örnek")
+    with pytest.raises(ValueError):
+        prompt_parts(Q, "dynamic_fewshot_tr")
 
 
 def test_official_notebook_is_verbatim_organizer_wording():

@@ -28,7 +28,7 @@ def test_importing_every_module_pulls_no_ml_library(tmp_path):
         (tmp_path / name).mkdir()
         (tmp_path / name / "__init__.py").write_text(f"raise ImportError('{name} imported eagerly')\n")
     code = ("import sys, mmcqa_tr, mmcqa_tr.postprocess, mmcqa_tr.data, mmcqa_tr.prompts, "
-            "mmcqa_tr.checkpoint, mmcqa_tr.eval_utils, mmcqa_tr.inference\n"
+            "mmcqa_tr.checkpoint, mmcqa_tr.eval_utils, mmcqa_tr.inference, mmcqa_tr.retriever\n"
             f"print([m for m in {HEAVY!r} if m in sys.modules])")
     proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True,
                           env={"PYTHONPATH": str(tmp_path), "PATH": ""}, check=False)
@@ -300,3 +300,36 @@ def test_is_degenerate_answer_and_rate_tracking(media, tmp_path, monkeypatch):
     s = run_experiment(rows, root, tmp_path / "deg.jsonl", model_key="qwen25_omni_3b",
                        prompt_preset="concise_tr", max_visual_tokens=512, limit=2)
     assert s["n_degenerate"] == 1 and s["degenerate_rate"] == 0.5
+
+
+def test_run_experiment_dynamic_fewshot_retriever_logs_exemplars_and_guards_config(media, tmp_path, monkeypatch):
+    from mmcqa_tr.retriever import QuestionTemplateRetriever
+
+    root, rows = media
+    train_rows = [
+        {"id": "t1", "image": "images/t1.jpg", "question": "r0", "answer": "Tuğla"},
+        {"id": "t2", "image": "images/t2.jpg", "question": "r1", "answer": "Ahşap"},
+        {"id": "t3", "image": "images/t3.jpg", "question": "Kaç adet var?", "answer": "2"},
+    ]
+    ret = QuestionTemplateRetriever(train_rows)
+    seen = []
+
+    class Recording(FakeBackend):
+        def generate(self, image, parts, **kw):
+            seen.append(parts)
+            return super().generate(image, parts, **kw)
+
+    _use(monkeypatch, Recording())
+    out = tmp_path / "dyn.jsonl"
+    s = run_experiment(rows, root, out, model_key="qwen3_vl_8b", prompt_preset="dynamic_fewshot_tr",
+                       max_visual_tokens=1280, few_shot_retriever=ret, few_shot_k=2, limit=1)
+    assert seen[0][0].startswith("Örnek")
+    assert s["retriever_id"] == f"{ret.fingerprint}:k=2"
+    rec = load_checkpoint_jsonl(out)[0]["r0"]
+    assert len(rec["exemplar_ids"]) == 2
+    with pytest.raises(ValueError, match="different config"):
+        run_experiment(rows, root, out, model_key="qwen3_vl_8b", prompt_preset="dynamic_fewshot_tr",
+                       max_visual_tokens=1280, few_shot_retriever=ret, few_shot_k=3, limit=2)
+    with pytest.raises(ValueError, match="not both"):
+        run_experiment(rows, root, tmp_path / "bad.jsonl", model_key="qwen3_vl_8b", prompt_preset="dynamic_fewshot_tr",
+                       max_visual_tokens=1280, few_shot=train_rows[:1], few_shot_retriever=ret, limit=1)
