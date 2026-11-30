@@ -89,6 +89,14 @@ def test_paired_bootstrap_identical_scores():
     assert ci == {"diff_mean": 0.0, "ci_low": 0.0, "ci_high": 0.0, "p_two_sided": 1.0}
 
 
+def test_paired_bootstrap_ignores_float_noise_between_identical_predictions():
+    # BERTScore re-scoring the same answers differs by ~1e-8; that must not read as significant.
+    a = [0.5 + i / 1000 for i in range(300)]
+    b = [x - 3e-8 for x in a]
+    ci = paired_bootstrap_ci(a, b, n_boot=500)
+    assert ci == {"diff_mean": 0.0, "ci_low": 0.0, "ci_high": 0.0, "p_two_sided": 1.0}
+
+
 def test_paired_bootstrap_rejects_unpaired_input():
     with pytest.raises(ValueError):
         paired_bootstrap_ci([0.1, 0.2], [0.1])

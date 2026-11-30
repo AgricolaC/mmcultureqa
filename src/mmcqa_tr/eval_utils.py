@@ -30,6 +30,7 @@ from pathlib import Path
 
 LANG = "tr"
 PARITY_TOLERANCE = 1e-4
+NOISE_FLOOR = 1e-6
 
 
 # ----------------------------------------------------------------------------- alignment
@@ -144,11 +145,13 @@ def paired_bootstrap_ci(scores_a: list[float], scores_b: list[float], *, n_boot:
 
     Returns ``diff_mean``, the percentile ``(1 - alpha)`` interval ``ci_low``/``ci_high``
     and ``p_two_sided`` = twice the smaller share of resampled means on either side of 0
-    (capped at 1).
+    (capped at 1). Per-item differences within ``NOISE_FLOOR`` (the 6-decimal precision
+    ``backbone.py`` reports) count as 0, because re-scoring identical answers with
+    BERTScore drifts by about 1e-8 and would otherwise look significant.
     """
     if len(scores_a) != len(scores_b) or not scores_a:
         raise ValueError("paired bootstrap needs two non-empty score lists of equal length")
-    diffs = [float(a) - float(b) for a, b in zip(scores_a, scores_b)]
+    diffs = [d if abs(d) > NOISE_FLOOR else 0.0 for d in (float(a) - float(b) for a, b in zip(scores_a, scores_b))]
     n = len(diffs)
     diff_mean = sum(diffs) / n
     rng = random.Random(seed)
