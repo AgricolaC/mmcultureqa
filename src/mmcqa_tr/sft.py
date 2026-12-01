@@ -210,8 +210,13 @@ def train_qlora_sft(
 
     major_tf = tuple(int(x) for x in transformers.__version__.split(".")[:2])
     dtype_kw = {"dtype": dtype} if major_tf >= (4, 56) else {"torch_dtype": dtype}
+    # Pin explicitly to cuda:0 so accelerate never silently offloads 4-bit layers to CPU.
     model = transformers.AutoModelForImageTextToText.from_pretrained(
-        spec.model_id, device_map="auto", quantization_config=quant, attn_implementation="sdpa", **dtype_kw)
+        spec.model_id, device_map={"": 0}, quantization_config=quant, attn_implementation="sdpa", **dtype_kw)
+    offloaded = [k for k, v in getattr(model, "hf_device_map", {}).items() if str(v) in ("cpu", "disk")]
+    if offloaded:
+        raise RuntimeError(f"Model offloaded {len(offloaded)} module(s) to CPU/disk ({offloaded[:3]}); "
+                           "restart the Colab session to clear zombie GPU RAM.")
     model.config.use_cache = False
 
     if config.quantize_4bit:
@@ -266,7 +271,7 @@ def train_qlora_sft(
 
     print(f"[sft] {spec.model_id} | {len(rows)} rows x {config.epochs:g} ep = {total_examples} ex "
           f"({total_opt_steps} opt steps, accum={config.grad_accum_steps}) | dtype={dtype_name} | "
-          f"4bit={config.quantize_4bit} | cap={config.max_visual_tokens} vt | schedule={schedule}")
+          f"4bit={config.quantize_4bit} | cap={config.max_visual_tokens} vt | schedule={schedule}", flush=True)
 
     model.train()
     optimizer.zero_grad(set_to_none=True)

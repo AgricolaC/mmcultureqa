@@ -120,8 +120,8 @@ def gpu_sprint_profile(gpu_mem_gb: float, compute_capability: tuple[int, int]) -
         return {
             "tier": "l4_24gb",
             "dtype": dtype,
-            "stage1_models": ["qwen3_vl_30b_a3b"],
-            "high_res_vt": 1024,
+            "stage1_models": [],  # 30B-A3B MoE fused experts + 32B exceed L4's 22.0 GiB usable VRAM
+            "high_res_vt": 1280,
             "sft_model_key": "qwen3_vl_8b",
             "eval_vt_8b": 1280,
         }
@@ -229,6 +229,10 @@ def load_backend(spec: ModelSpec, *, max_visual_tokens: int, quantize_4bit: bool
             model = transformers.Qwen2_5OmniThinkerForConditionalGeneration.from_pretrained(spec.model_id, **common)
         else:
             model = transformers.AutoModelForImageTextToText.from_pretrained(spec.model_id, **common)
+        offloaded = [k for k, v in getattr(model, "hf_device_map", {}).items() if str(v) in ("cpu", "disk")]
+        if offloaded:
+            raise RuntimeError(f"{spec.model_id} offloaded {len(offloaded)} module(s) to CPU/disk ({offloaded[:3]}); "
+                               "model exceeds available GPU VRAM or zombie VRAM needs a session restart.")
         if adapter_key is not None:
             from peft import PeftModel
 

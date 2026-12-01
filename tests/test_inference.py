@@ -490,7 +490,7 @@ def test_gpu_sprint_profile_adapts_across_t4_l4_a100_g4():
 
     l4 = inference.gpu_sprint_profile(22.5, (8, 9))
     assert l4["tier"] == "l4_24gb" and l4["dtype"] == "bfloat16"
-    assert l4["stage1_models"] == ["qwen3_vl_30b_a3b"] and l4["high_res_vt"] == 1024
+    assert l4["stage1_models"] == [] and l4["high_res_vt"] == 1280
 
     a100 = inference.gpu_sprint_profile(40.0, (8, 0))
     assert a100["tier"] == "a100_40gb" and a100["stage1_models"] == ["qwen3_vl_30b_a3b", "qwen3_vl_32b"]
