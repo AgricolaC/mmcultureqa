@@ -29,7 +29,7 @@ def test_importing_every_module_pulls_no_ml_library(tmp_path):
         (tmp_path / name / "__init__.py").write_text(f"raise ImportError('{name} imported eagerly')\n")
     code = ("import sys, mmcqa_tr, mmcqa_tr.postprocess, mmcqa_tr.data, mmcqa_tr.prompts, "
             "mmcqa_tr.checkpoint, mmcqa_tr.eval_utils, mmcqa_tr.inference, mmcqa_tr.retriever, "
-            "mmcqa_tr.mbr, mmcqa_tr.sft\n"
+            "mmcqa_tr.mbr, mmcqa_tr.sft, mmcqa_tr.api_runner\n"
             f"print([m for m in {HEAVY!r} if m in sys.modules])")
     proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True,
                           env={"PYTHONPATH": str(tmp_path), "PATH": ""}, check=False)
@@ -68,11 +68,14 @@ def test_model_presets():
         "qwen35_9b",
         "qwen35_27b",
         "qwen35_35b_a3b",
+        "qwen38_27b",
+        "gemma4_31b",
+        "gemma4_26b_a4b",
     }
-    omni, vl, vl30, vl32, q9, q27, q35 = (
+    omni, vl, vl30, vl32, q9, q27, q35, q38, g31, g26 = (
         MODEL_PRESETS[k]
         for k in ("qwen25_omni_3b", "qwen3_vl_8b", "qwen3_vl_30b_a3b", "qwen3_vl_32b",
-                  "qwen35_9b", "qwen35_27b", "qwen35_35b_a3b")
+                  "qwen35_9b", "qwen35_27b", "qwen35_35b_a3b", "qwen38_27b", "gemma4_31b", "gemma4_26b_a4b")
     )
     assert isinstance(omni, ModelSpec)
     assert (omni.model_id, omni.patch_px, omni.default_visual_tokens, omni.high_res_visual_tokens, omni.loader,
@@ -87,6 +90,9 @@ def test_model_presets():
     assert (q27.model_id, q27.high_res_visual_tokens, q27.supports_thinking) == ("Qwen/Qwen3.5-27B", 1536, True)
     assert (q35.model_id, q35.default_visual_tokens, q35.high_res_visual_tokens, q35.supports_thinking) == (
         "Qwen/Qwen3.5-35B-A3B", 768, 1536, True)
+    assert (q38.model_id, q38.high_res_visual_tokens, q38.supports_thinking) == ("Qwen/Qwen3.8-27B", 1536, True)
+    assert (g31.model_id, g31.high_res_visual_tokens, g31.supports_thinking) == ("google/gemma-4-31B-it", 1536, False)
+    assert (g26.model_id, g26.high_res_visual_tokens, g26.supports_thinking) == ("google/gemma-4-26B-A4B-it", 1536, False)
 
 
 # ----------------------------------------------------------------------------- run_experiment with a fake model
@@ -424,7 +430,7 @@ def test_load_backend_skips_visual_modules_and_sets_use_fast(monkeypatch):
     try:
         b1 = inference.load_backend(MODEL_PRESETS["qwen3_vl_8b"], max_visual_tokens=1280,
                                     quantize_4bit=True, skip_visual_4bit=True)
-        assert seen["bnb"][-1]["llm_int8_skip_modules"] == ["visual", "lm_head"]
+        assert seen["bnb"][-1]["llm_int8_skip_modules"] == ["visual", "vision_tower", "lm_head"]
         assert seen["proc"][-1][2]["use_fast"] is True
         assert b1.info()["skip_visual_4bit"] is True
 

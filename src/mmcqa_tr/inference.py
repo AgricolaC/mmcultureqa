@@ -26,7 +26,7 @@ from .prompts import FEW_SHOT_PRESETS, OMNI_SYSTEM, is_ocr_routed_zero_shot, pro
 
 FALLBACK_MAX_NEW_TOKENS = 32
 DEFAULT_MAX_RETRIES = 2
-VISUAL_SKIP_MODULES = ("visual", "lm_head")
+VISUAL_SKIP_MODULES = ("visual", "vision_tower", "lm_head")
 _CONFIG_KEYS = (
     "model_key",
     "prompt_preset",
@@ -53,15 +53,19 @@ class ModelSpec:
 
 MODEL_PRESETS: dict[str, ModelSpec] = {
     "qwen25_omni_3b": ModelSpec("Qwen/Qwen2.5-Omni-3B", 28, 512, 1024, "qwen25_omni", False),
-    # default Colab T4 Run 2
+    # default Colab T4 / L4 SFT specialist
     "qwen3_vl_8b": ModelSpec("Qwen/Qwen3-VL-8B-Instruct", 32, 512, 1280, "auto_vlm", False),
-    # Colab Pro A100 / L4 (transformers 4.57.6 compatible, zero env upgrade)
+    # transformers 4.57.6 fallback large models (superseded by qwen38_27b when transformers>=5.0)
     "qwen3_vl_30b_a3b": ModelSpec("Qwen/Qwen3-VL-30B-A3B-Instruct", 32, 768, 1536, "auto_vlm", False),
     "qwen3_vl_32b": ModelSpec("Qwen/Qwen3-VL-32B-Instruct", 32, 768, 1536, "auto_vlm", False),
-    # transformers >= 5.0 (Cell 2b isolated scorer venv)
+    # transformers >= 5.0 (Cell 2b / Cell 8 isolated scorer venv)
     "qwen35_9b": ModelSpec("Qwen/Qwen3.5-9B", 32, 512, 1280, "auto_vlm", True),
     "qwen35_27b": ModelSpec("Qwen/Qwen3.5-27B", 32, 768, 1536, "auto_vlm", True),
     "qwen35_35b_a3b": ModelSpec("Qwen/Qwen3.5-35B-A3B", 32, 768, 1536, "auto_vlm", True),
+    # Late-2026 SOTA open-weight local VLMs (A100 / G4 / Heron; transformers >= 5.0)
+    "qwen38_27b": ModelSpec("Qwen/Qwen3.8-27B", 32, 768, 1536, "auto_vlm", True),
+    "gemma4_31b": ModelSpec("google/gemma-4-31B-it", 32, 768, 1536, "auto_vlm", False),
+    "gemma4_26b_a4b": ModelSpec("google/gemma-4-26B-A4B-it", 32, 768, 1536, "auto_vlm", False),
 }
 
 
@@ -183,8 +187,9 @@ class _Backend:
                                                           **kwargs)
                 inputs = self.processor(text=[text], images=[image], return_tensors="pt", padding=True)
                 inputs = inputs.to(self.model.device)
-                inputs["pixel_values"] = inputs["pixel_values"].to(getattr(torch, self.dtype_name))
-            grid = inputs["image_grid_thw"].tolist()
+                if "pixel_values" in inputs:
+                    inputs["pixel_values"] = inputs["pixel_values"].to(getattr(torch, self.dtype_name))
+            grid = inputs["image_grid_thw"].tolist() if "image_grid_thw" in inputs else None
             generated = self.model.generate(**inputs, do_sample=False, max_new_tokens=max_new_tokens)
             out = self.processor.batch_decode(generated[:, inputs["input_ids"].shape[1]:], skip_special_tokens=True,
                                               clean_up_tokenization_spaces=False)[0]
@@ -247,11 +252,14 @@ def load_backend(spec: ModelSpec, *, max_visual_tokens: int, quantize_4bit: bool
     else:
         processor = transformers.AutoProcessor.from_pretrained(spec.model_id, use_fast=True)
         ip = processor.image_processor
-        shortest = min(int((getattr(ip, "size", None) or {}).get("shortest_edge", 65536)), max_pixels)
-        ip.size = {"longest_edge": max_pixels, "shortest_edge": shortest}
-        for attr, value in (("max_pixels", max_pixels), ("min_pixels", shortest)):
-            if hasattr(ip, attr):
-                setattr(ip, attr, value)
+        ip_size = getattr(ip, "size", None)
+        if hasattr(ip, "max_pixels") or (isinstance(ip_size, dict) and "longest_edge" in ip_size):
+            shortest = min(int((ip_size or {}).get("shortest_edge", 65536)), max_pixels)
+            if isinstance(ip_size, dict) and "longest_edge" in ip_size:
+                ip.size = {"longest_edge": max_pixels, "shortest_edge": shortest}
+            for attr, value in (("max_pixels", max_pixels), ("min_pixels", shortest)):
+                if hasattr(ip, attr):
+                    setattr(ip, attr, value)
     vis_mode = f"skip={list(VISUAL_SKIP_MODULES)}" if (quantize_4bit and skip_visual_4bit) else f"4bit={quantize_4bit}"
     adp_tag = f" | adapter={Path(adapter_key).name}" if adapter_key else ""
     print(f"[inference] {spec.model_id}{adp_tag} | dtype {dtype_name} | cc {major}.{minor} | {vis_mode} | "

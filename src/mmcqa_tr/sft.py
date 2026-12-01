@@ -21,7 +21,7 @@ from .prompts import FEW_SHOT_PRESETS, prompt_parts
 
 DEFAULT_LORA_MODULES = ("q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj")
 MOE_ATTN_LORA_MODULES = ("q_proj", "k_proj", "v_proj", "o_proj")
-MOE_MODEL_KEYS = {"qwen3_vl_30b_a3b", "qwen35_35b_a3b"}
+MOE_MODEL_KEYS = {"qwen3_vl_30b_a3b", "qwen35_35b_a3b", "gemma4_26b_a4b"}
 
 
 @dataclass(frozen=True)
@@ -239,11 +239,14 @@ def train_qlora_sft(
 
     processor = transformers.AutoProcessor.from_pretrained(spec.model_id, use_fast=True)
     ip = processor.image_processor
-    shortest = min(int((getattr(ip, "size", None) or {}).get("shortest_edge", 65536)), max_pixels)
-    ip.size = {"longest_edge": max_pixels, "shortest_edge": shortest}
-    for attr, value in (("max_pixels", max_pixels), ("min_pixels", shortest)):
-        if hasattr(ip, attr):
-            setattr(ip, attr, value)
+    ip_size = getattr(ip, "size", None)
+    if hasattr(ip, "max_pixels") or (isinstance(ip_size, dict) and "longest_edge" in ip_size):
+        shortest = min(int((ip_size or {}).get("shortest_edge", 65536)), max_pixels)
+        if isinstance(ip_size, dict) and "longest_edge" in ip_size:
+            ip.size = {"longest_edge": max_pixels, "shortest_edge": shortest}
+        for attr, value in (("max_pixels", max_pixels), ("min_pixels", shortest)):
+            if hasattr(ip, attr):
+                setattr(ip, attr, value)
     pad_id = getattr(processor.tokenizer, "pad_token_id", None)
     think_kw = {"enable_thinking": config.enable_thinking} if spec.supports_thinking else {}
 
