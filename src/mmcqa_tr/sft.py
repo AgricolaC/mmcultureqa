@@ -176,7 +176,7 @@ def train_qlora_sft(
 
     import torch
     import transformers
-    from peft import LoraConfig, PeftModel, get_peft_model, prepare_model_for_kbit_training
+    from peft import LoraConfig, PeftModel, get_peft_model
 
     if not torch.cuda.is_available():
         raise RuntimeError("QLoRA SFT requires a CUDA GPU (Colab Pro A100 / L4).")
@@ -231,12 +231,14 @@ def train_qlora_sft(
                            "restart the Colab session to clear zombie GPU RAM.")
     model.config.use_cache = False
 
-    if config.quantize_4bit:
-        model = prepare_model_for_kbit_training(model, use_gradient_checkpointing=True,
-                                                gradient_checkpointing_kwargs={"use_reentrant": False})
-    else:
-        model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
-        model.enable_input_require_grads()
+    for param in model.parameters():
+        param.requires_grad = False
+        # Only 1D norms need fp32 stability; peft's prepare_model_for_kbit_training casts frozen
+        # embed_tokens, lm_head, and visual to fp32, wasting ~4.5 GiB and OOMing 22 GiB L4 GPUs.
+        if param.ndim == 1 and param.dtype in (torch.float16, torch.bfloat16):
+            param.data = param.data.to(torch.float32)
+    model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+    model.enable_input_require_grads()
 
     resume = find_resume_checkpoint(output_dir, schedule)
     if resume is not None:
