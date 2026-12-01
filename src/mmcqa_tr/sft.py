@@ -147,6 +147,16 @@ def compute_checkpoint_schedule(n_examples: int, epochs: float, save_every_epoch
     return sorted(milestones.items())
 
 
+def find_resume_checkpoint(output_dir: Path, schedule: list[tuple[int, str]]) -> tuple[int, str, Path] | None:
+    """Return the latest saved ``(opt_step, tag, ckpt_dir)`` from ``schedule``, or ``None``."""
+    output_dir = Path(output_dir)
+    for step, tag in reversed(schedule):
+        ckpt = output_dir / tag
+        if (ckpt / "adapter_config.json").exists():
+            return step, tag, ckpt
+    return None
+
+
 def train_qlora_sft(
     train_rows: list[dict],
     media_root: Path,
@@ -162,9 +172,11 @@ def train_qlora_sft(
     along with ``sft_meta.json``. Existing completed runs with all scheduled checkpoints
     return immediately without retraining.
     """
+    import warnings
+
     import torch
     import transformers
-    from peft import LoraConfig, get_peft_model, prepare_model_for_kbit_training
+    from peft import LoraConfig, PeftModel, get_peft_model, prepare_model_for_kbit_training
 
     if not torch.cuda.is_available():
         raise RuntimeError("QLoRA SFT requires a CUDA GPU (Colab Pro A100 / L4).")
@@ -226,15 +238,22 @@ def train_qlora_sft(
         model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
         model.enable_input_require_grads()
 
-    lora_cfg = LoraConfig(
-        r=config.lora_r,
-        lora_alpha=config.lora_alpha,
-        lora_dropout=config.lora_dropout,
-        bias="none",
-        task_type="CAUSAL_LM",
-        target_modules=list(config.target_modules),
-    )
-    model = get_peft_model(model, lora_cfg)
+    resume = find_resume_checkpoint(output_dir, schedule)
+    if resume is not None:
+        resume_step, resume_tag, resume_ckpt = resume
+        model = PeftModel.from_pretrained(model, str(resume_ckpt), is_trainable=True)
+        print(f"[sft] loaded existing adapter {resume_tag} (step {resume_step}) for mid-run resume", flush=True)
+    else:
+        resume_step, resume_tag = 0, None
+        lora_cfg = LoraConfig(
+            r=config.lora_r,
+            lora_alpha=config.lora_alpha,
+            lora_dropout=config.lora_dropout,
+            bias="none",
+            task_type="CAUSAL_LM",
+            target_modules=list(config.target_modules),
+        )
+        model = get_peft_model(model, lora_cfg)
     model.print_trainable_parameters()
 
     processor = transformers.AutoProcessor.from_pretrained(spec.model_id, use_fast=True)
@@ -262,6 +281,11 @@ def train_qlora_sft(
     except Exception:  # noqa: BLE001
         optimizer = torch.optim.AdamW(trainable_params, lr=config.learning_rate, weight_decay=config.weight_decay)
     scheduler = transformers.get_cosine_schedule_with_warmup(optimizer, warmup_steps, total_opt_steps)
+    if resume_step > 0:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            for _ in range(resume_step):
+                scheduler.step()
 
     # Build deterministic shuffled epoch order across ceil(epochs) passes.
     rng = random.Random(config.seed)
@@ -271,21 +295,26 @@ def train_qlora_sft(
         rng.shuffle(ep_rows)
         stream.extend(ep_rows)
     stream = stream[:total_examples]
+    skip_examples = min(len(stream), resume_step * config.grad_accum_steps)
+    if skip_examples > 0:
+        stream = stream[skip_examples:]
 
+    resume_msg = f" | RESUME from {resume_tag} (step {resume_step}, skipped {skip_examples}/{total_examples} ex)" if resume_step else ""
     print(f"[sft] {spec.model_id} | {len(rows)} rows x {config.epochs:g} ep = {total_examples} ex "
           f"({total_opt_steps} opt steps, accum={config.grad_accum_steps}) | dtype={dtype_name} | "
-          f"4bit={config.quantize_4bit} | cap={config.max_visual_tokens} vt | schedule={schedule}", flush=True)
+          f"4bit={config.quantize_4bit} | cap={config.max_visual_tokens} vt | schedule={schedule}{resume_msg}", flush=True)
 
     model.train()
     optimizer.zero_grad(set_to_none=True)
     media_root = Path(media_root)
-    opt_step = 0
+    opt_step = resume_step
     accum_count = 0
     skipped_items = 0
     running_loss = 0.0
     loss_count = 0
     loss_history: list[dict] = []
-    saved_ckpts: list[str] = []
+    saved_ckpts: list[str] = [str(output_dir / tag) for step, tag in schedule
+                              if step <= resume_step and (output_dir / tag / "adapter_config.json").exists()]
     t_start = time.perf_counter()
 
     for idx, row in enumerate(stream, 1):
@@ -326,10 +355,11 @@ def train_qlora_sft(
             opt_step += 1
             accum_count = 0
 
-            if opt_step % log_every_steps == 0 or opt_step == 1 or opt_step in schedule_map:
+            if opt_step % log_every_steps == 0 or opt_step == resume_step + 1 or opt_step in schedule_map:
                 avg_loss = running_loss / max(1, loss_count)
                 elapsed_min = (time.perf_counter() - t_start) / 60.0
-                eta_min = elapsed_min * max(0, total_opt_steps - opt_step) / max(1, opt_step)
+                steps_this_session = max(1, opt_step - resume_step)
+                eta_min = elapsed_min * max(0, total_opt_steps - opt_step) / steps_this_session
                 lr_now = scheduler.get_last_lr()[0]
                 print(f"  step {opt_step:4d}/{total_opt_steps} | loss={avg_loss:.4f} | lr={lr_now:.2e} | "
                       f"elapsed={elapsed_min:.1f}m eta={eta_min:.1f}m | skipped={skipped_items}", flush=True)

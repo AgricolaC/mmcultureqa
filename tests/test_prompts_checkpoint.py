@@ -191,8 +191,8 @@ def test_export_writes_expected_order_and_zip(tmp_path):
     out = tmp_path / "prediction_qa_tr_devtest.jsonl"
     zpath = export_submission(RECORDS, ["b", "a"], out)
     assert zpath == tmp_path / "prediction_qa_tr_devtest.zip"
-    assert _read_jsonl(out) == [{"id": "b", "answer": "2", "lang": "tr"},
-                                {"id": "a", "answer": "Tuğla", "lang": "tr"}]
+    assert _read_jsonl(out) == [{"id": "b", "answer": "2"},
+                                {"id": "a", "answer": "Tuğla"}]
     with zipfile.ZipFile(zpath) as zf:
         assert zf.namelist() == ["prediction.jsonl"]
         assert zf.read("prediction.jsonl").decode("utf-8") == out.read_text(encoding="utf-8")
@@ -218,4 +218,4 @@ def test_export_recleans_from_raw_answer_ignoring_stale_clean_answer(tmp_path):
     recs = {"a": {"id": "a", "raw_answer": "1204 1349 - 1204 = 145 Cevap: 145", "clean_answer": "stale echo"}}
     out = tmp_path / "p.jsonl"
     export_submission(recs, ["a"], out, use_cleaned=True, make_zip=False)
-    assert _read_jsonl(out) == [{"id": "a", "answer": "145", "lang": "tr"}]
+    assert _read_jsonl(out) == [{"id": "a", "answer": "145"}]

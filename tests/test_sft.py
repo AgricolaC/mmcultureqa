@@ -69,3 +69,16 @@ def test_compute_checkpoint_schedule_half_epochs():
     steps = [s for s, _ in sched]
     assert tags == ["epoch_0.5", "epoch_1", "epoch_1.5", "epoch_2"]
     assert steps == sorted(steps) and steps[-1] == 1234
+
+
+def test_find_resume_checkpoint_picks_latest_saved_adapter(tmp_path):
+    from mmcqa_tr.sft import find_resume_checkpoint
+
+    sched = [(308, "epoch_0.5"), (617, "epoch_1"), (925, "epoch_1.5"), (1234, "epoch_2")]
+    assert find_resume_checkpoint(tmp_path, sched) is None
+    (tmp_path / "epoch_0.5").mkdir()
+    (tmp_path / "epoch_0.5" / "adapter_config.json").write_text("{}")
+    assert find_resume_checkpoint(tmp_path, sched) == (308, "epoch_0.5", tmp_path / "epoch_0.5")
+    (tmp_path / "epoch_1").mkdir()
+    (tmp_path / "epoch_1" / "adapter_config.json").write_text("{}")
+    assert find_resume_checkpoint(tmp_path, sched) == (617, "epoch_1", tmp_path / "epoch_1")

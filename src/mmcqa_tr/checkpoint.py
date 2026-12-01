@@ -88,7 +88,7 @@ def _submission_answer(record: dict, use_cleaned: bool) -> str:
 
 def export_submission(records_by_id: dict[str, dict], expected_ids: list[str], out_jsonl: Path, *,
                       use_cleaned: bool = True, make_zip: bool = True) -> Path:
-    """Write ``{"id", "answer", "lang": "tr"}`` lines in ``expected_ids`` order.
+    """Write ``{"id", "answer"}`` lines in ``expected_ids`` order.
 
     Raises ``ValueError`` before writing anything if ``expected_ids`` has duplicates or
     if any id is missing from or extra to ``records_by_id``. With ``make_zip`` the file
@@ -104,7 +104,7 @@ def export_submission(records_by_id: dict[str, dict], expected_ids: list[str], o
     if missing or extra:
         raise ValueError(f"id mismatch: missing={len(missing)} (e.g. {missing[:3]}), "
                          f"extra={len(extra)} (e.g. {extra[:3]})")
-    lines = [json.dumps({"id": i, "answer": _submission_answer(records_by_id[i], use_cleaned), "lang": "tr"},
+    lines = [json.dumps({"id": i, "answer": _submission_answer(records_by_id[i], use_cleaned)},
                         ensure_ascii=False) + "\n" for i in expected]
     empty = sum(1 for i in expected if not _submission_answer(records_by_id[i], use_cleaned).strip())
     if empty:
