@@ -482,3 +482,18 @@ def test_run_experiment_guards_adapter_path_and_legacy_none(media, tmp_path, mon
     with pytest.raises(ValueError, match="different config"):
         run_experiment(rows, root, out, model_key="qwen3_vl_8b", prompt_preset="vlmeval_en_tr",
                        max_visual_tokens=1280, adapter_path=None, limit=2)
+
+
+def test_gpu_sprint_profile_adapts_across_t4_l4_a100_g4():
+    t4 = inference.gpu_sprint_profile(15.0, (7, 5))
+    assert t4["tier"] == "t4_16gb" and t4["dtype"] == "float16" and t4["stage1_models"] == []
+
+    l4 = inference.gpu_sprint_profile(22.5, (8, 9))
+    assert l4["tier"] == "l4_24gb" and l4["dtype"] == "bfloat16"
+    assert l4["stage1_models"] == ["qwen3_vl_30b_a3b"] and l4["high_res_vt"] == 1024
+
+    a100 = inference.gpu_sprint_profile(40.0, (8, 0))
+    assert a100["tier"] == "a100_40gb" and a100["stage1_models"] == ["qwen3_vl_30b_a3b", "qwen3_vl_32b"]
+
+    g4 = inference.gpu_sprint_profile(95.0, (12, 0))
+    assert g4["tier"] == "large_gpu_80gb_plus" and g4["dtype"] == "bfloat16" and g4["high_res_vt"] == 1536

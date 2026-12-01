@@ -54,7 +54,14 @@ def recommended_sft_config(model_key: str, gpu_mem_gb: float, **overrides) -> Sf
     is_moe = model_key in MOE_MODEL_KEYS
     is_small = model_key in {"qwen3_vl_8b", "qwen35_9b"}
     quantize_4bit = not (is_small and gpu_mem_gb >= 70.0)
-    max_vt = 1280 if (is_small and gpu_mem_gb >= 70.0) else (1024 if gpu_mem_gb >= 35.0 else 768)
+    if is_small and gpu_mem_gb >= 70.0:
+        max_vt = 1280
+    elif gpu_mem_gb >= 35.0:
+        max_vt = 1024
+    elif gpu_mem_gb >= 20.0:
+        max_vt = 768
+    else:
+        max_vt = 512
     target_modules = MOE_ATTN_LORA_MODULES if is_moe else DEFAULT_LORA_MODULES
     lr = 5e-5 if not is_small else 1e-4
     base = dict(

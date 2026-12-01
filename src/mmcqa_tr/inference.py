@@ -88,6 +88,53 @@ def select_compute_dtype(major_cc: int | None, *, force_fp16_on_turing: bool = T
     return "bfloat16"
 
 
+def gpu_sprint_profile(gpu_mem_gb: float, compute_capability: tuple[int, int]) -> dict:
+    """Auto-select safe Stage 1 models, visual token budget, and SFT defaults for the attached GPU.
+
+    Tiers:
+    - ``>= 70 GB`` (A100-80GB / G4-96GB Blackwell): both 30B-A3B & 32B @ 1536 vt; 8B pure bf16 LoRA.
+    - ``35–69 GB`` (A100-40GB): both 30B-A3B & 32B @ 1536 vt; 8B QLoRA @ 1024 vt.
+    - ``20–34 GB`` (L4-24GB): fast 30B-A3B MoE @ 1024 vt (skips dense 32B OOM cliff); 8B QLoRA @ 768 vt.
+    - ``< 20 GB`` (T4-16GB): skips 30B/32B Stage 1; 8B QLoRA @ 512 vt.
+    """
+    dtype = select_compute_dtype(compute_capability[0])
+    if gpu_mem_gb >= 70.0:
+        return {
+            "tier": "large_gpu_80gb_plus",
+            "dtype": dtype,
+            "stage1_models": ["qwen3_vl_30b_a3b", "qwen3_vl_32b"],
+            "high_res_vt": 1536,
+            "sft_model_key": "qwen3_vl_8b",
+            "eval_vt_8b": 1280,
+        }
+    if gpu_mem_gb >= 35.0:
+        return {
+            "tier": "a100_40gb",
+            "dtype": dtype,
+            "stage1_models": ["qwen3_vl_30b_a3b", "qwen3_vl_32b"],
+            "high_res_vt": 1536,
+            "sft_model_key": "qwen3_vl_8b",
+            "eval_vt_8b": 1280,
+        }
+    if gpu_mem_gb >= 20.0:
+        return {
+            "tier": "l4_24gb",
+            "dtype": dtype,
+            "stage1_models": ["qwen3_vl_30b_a3b"],
+            "high_res_vt": 1024,
+            "sft_model_key": "qwen3_vl_8b",
+            "eval_vt_8b": 1280,
+        }
+    return {
+        "tier": "t4_16gb",
+        "dtype": dtype,
+        "stage1_models": [],
+        "high_res_vt": 1280,
+        "sft_model_key": "qwen3_vl_8b",
+        "eval_vt_8b": 1280,
+    }
+
+
 # ----------------------------------------------------------------------------- GPU backend (lazy imports)
 _MODEL_CACHE: dict[tuple, tuple] = {}
 
