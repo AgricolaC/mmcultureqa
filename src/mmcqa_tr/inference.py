@@ -14,8 +14,10 @@ the run raises if the cap was not applied.
 from __future__ import annotations
 
 import json
+import os
 import statistics
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
@@ -26,6 +28,7 @@ from .prompts import FEW_SHOT_PRESETS, OMNI_SYSTEM, is_ocr_routed_zero_shot, pro
 
 FALLBACK_MAX_NEW_TOKENS = 32
 DEFAULT_MAX_RETRIES = 2
+EMPTY_CACHE_EVERY = 50
 VISUAL_SKIP_MODULES = ("visual", "vision_tower", "lm_head")
 _CONFIG_KEYS = (
     "model_key",
@@ -62,9 +65,11 @@ MODEL_PRESETS: dict[str, ModelSpec] = {
     "qwen35_9b": ModelSpec("Qwen/Qwen3.5-9B", 32, 512, 1280, "auto_vlm", True),
     "qwen35_27b": ModelSpec("Qwen/Qwen3.5-27B", 32, 768, 1536, "auto_vlm", True),
     "qwen35_35b_a3b": ModelSpec("Qwen/Qwen3.5-35B-A3B", 32, 768, 1536, "auto_vlm", True),
-    # Late-2026 SOTA open-weight local VLMs (A100 / G4 / Heron; transformers >= 5.0)
+    # Late-2026 SOTA open-weight local VLMs (transformers >= 5.0)
     "qwen38_27b": ModelSpec("Qwen/Qwen3.8-27B", 32, 768, 1536, "auto_vlm", True),
     "gemma4_31b": ModelSpec("google/gemma-4-31B-it", 32, 768, 1536, "auto_vlm", False),
+    # Official Google multilingual QAT W4A16 (~17 GB VRAM; fits L4-24GB with zero English-calibration skew)
+    "gemma4_31b_qat": ModelSpec("google/gemma-4-31B-it-qat-w4a16-ct", 32, 768, 1280, "auto_vlm", False),
     "gemma4_26b_a4b": ModelSpec("google/gemma-4-26B-A4B-it", 32, 768, 1536, "auto_vlm", False),
 }
 
@@ -160,10 +165,18 @@ class _Backend:
         self.spec, self.model, self.processor = spec, model, processor
         self.dtype_name, self.device_info = dtype_name, device_info
         self.merge_size = int(getattr(processor.image_processor, "merge_size", 2))
+        self._gen_count = 0
 
     def info(self) -> dict:
         return {**_library_versions(), "dtype": self.dtype_name, "model_id": self.spec.model_id,
                 "loader": self.spec.loader, **self.device_info}
+
+    def _maybe_empty_cache(self, *, force: bool = False) -> None:
+        import torch
+
+        self._gen_count += 1
+        if force or (self._gen_count % EMPTY_CACHE_EVERY == 0):
+            torch.cuda.empty_cache()
 
     def generate(self, image, parts: list[str], *, enable_thinking: bool, max_new_tokens: int):
         import torch
@@ -194,13 +207,47 @@ class _Backend:
             out = self.processor.batch_decode(generated[:, inputs["input_ids"].shape[1]:], skip_special_tokens=True,
                                               clean_up_tokenization_spaces=False)[0]
         del inputs, generated
-        torch.cuda.empty_cache()  # avoids a slow creep to OOM over a long run
+        self._maybe_empty_cache()
         return out, grid
+
+    def generate_batch(self, images: list, parts_list: list[list[str]], *, enable_thinking: bool, max_new_tokens: int):
+        """Left-padded batched greedy decoding for ``auto_vlm`` models (ADR 0002)."""
+        import torch
+
+        if self.spec.loader == "qwen25_omni" or len(images) == 1:
+            return [self.generate(img, parts, enable_thinking=enable_thinking, max_new_tokens=max_new_tokens)
+                    for img, parts in zip(images, parts_list)]
+        tok = getattr(self.processor, "tokenizer", None)
+        if tok is not None:
+            tok.padding_side = "left"
+            if getattr(tok, "pad_token_id", None) is None and getattr(tok, "eos_token_id", None) is not None:
+                tok.pad_token_id = tok.eos_token_id
+        kwargs = {"enable_thinking": enable_thinking} if self.spec.supports_thinking else {}
+        texts = []
+        for parts in parts_list:
+            messages = [{"role": "user", "content": [{"type": "image"}] + [{"type": "text", "text": t} for t in parts]}]
+            texts.append(self.processor.apply_chat_template(messages, add_generation_prompt=True, tokenize=False, **kwargs))
+        with torch.no_grad():
+            inputs = self.processor(text=texts, images=images, return_tensors="pt", padding=True)
+            inputs = inputs.to(self.model.device)
+            if "pixel_values" in inputs:
+                inputs["pixel_values"] = inputs["pixel_values"].to(getattr(torch, self.dtype_name))
+            raw_grid = inputs["image_grid_thw"].tolist() if "image_grid_thw" in inputs else None
+            prompt_len = inputs["input_ids"].shape[1]
+            generated = self.model.generate(**inputs, do_sample=False, max_new_tokens=max_new_tokens)
+            outs = self.processor.batch_decode(generated[:, prompt_len:], skip_special_tokens=True,
+                                               clean_up_tokenization_spaces=False)
+        del inputs, generated
+        self._maybe_empty_cache()
+        grids = ([[g] for g in raw_grid] if (raw_grid is not None and len(raw_grid) == len(images))
+                 else [raw_grid for _ in images])
+        return list(zip(outs, grids))
 
 
 def load_backend(spec: ModelSpec, *, max_visual_tokens: int, quantize_4bit: bool,
                  skip_visual_4bit: bool = True, adapter_path: str | Path | None = None) -> _Backend:
     """Load (or reuse) the model (optionally with a PEFT LoRA adapter) capped at ``max_visual_tokens``."""
+    os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
     import torch
     import transformers
 
@@ -209,18 +256,20 @@ def load_backend(spec: ModelSpec, *, max_visual_tokens: int, quantize_4bit: bool
     major, minor = torch.cuda.get_device_capability(0)
     dtype_name = select_compute_dtype(major)
     dtype = getattr(torch, dtype_name)
+    prequantized = any(tag in spec.model_id.lower() for tag in ("-qat-", "-fp8", "-w4a16", "-ct"))
+    use_bnb_4bit = quantize_4bit and not prequantized
     adapter_key = str(Path(adapter_path).resolve()) if adapter_path else None
     device_info = {"device": torch.cuda.get_device_name(0), "compute_capability": [major, minor],
                    "bf16_supported_reported": bool(torch.cuda.is_bf16_supported()),
-                   "quantize_4bit": quantize_4bit, "skip_visual_4bit": skip_visual_4bit,
+                   "quantize_4bit": use_bnb_4bit, "skip_visual_4bit": skip_visual_4bit,
                    "adapter_path": adapter_key}
     max_pixels = visual_tokens_to_max_pixels(spec, max_visual_tokens)
 
-    key = (spec.model_id, quantize_4bit, skip_visual_4bit, dtype_name, adapter_key)
+    key = (spec.model_id, use_bnb_4bit, skip_visual_4bit, dtype_name, adapter_key)
     if key not in _MODEL_CACHE:
         release_models()
         quant = None
-        if quantize_4bit:
+        if use_bnb_4bit:
             quant_kwargs = dict(load_in_4bit=True, bnb_4bit_quant_type="nf4",
                                 bnb_4bit_compute_dtype=dtype, bnb_4bit_use_double_quant=True)
             if skip_visual_4bit:
@@ -308,16 +357,17 @@ def run_experiment(rows: list[dict], media_root: Path, out_jsonl: Path, *, model
                    adapter_path: str | Path | None = None, max_new_tokens: int = 32,
                    enable_thinking: bool = False, few_shot: list[dict] | None = None,
                    few_shot_retriever=None, few_shot_k: int = 4, limit: int | None = None,
-                   kill_sec_per_item: float | None = None, max_retries: int = DEFAULT_MAX_RETRIES) -> dict:
+                   kill_sec_per_item: float | None = None, max_retries: int = DEFAULT_MAX_RETRIES,
+                   batch_size: int = 1) -> dict:
     """Answer ``rows`` (first ``limit``), appending one checkpoint record per item.
 
     Resumes from ``out_jsonl`` (retrying errored or empty items up to ``max_retries``
     total attempts so a deterministic failure cannot block export forever) and refuses to
     mix a different config into an existing checkpoint. Pass either static ``few_shot``
     exemplars or a per-item ``few_shot_retriever`` (e.g. ``QuestionTemplateRetriever``)
-    for few-shot presets. Each record keeps ``raw_output``, ``raw_answer`` (after
-    ``</think>``), ``clean_answer``, ``attempts``, ``exemplar_ids``, ``image_grid_thw``,
-    ``visual_tokens`` and ``seconds``.
+    for few-shot presets. ``batch_size`` is logged per record for provenance but excluded
+    from ``_CONFIG_KEYS`` (ADR 0002), and batched chunks automatically fall back to
+    ``batch_size=1`` on OOM.
     """
     spec = MODEL_PRESETS[model_key]
     if enable_thinking and not spec.supports_thinking:
@@ -326,6 +376,8 @@ def run_experiment(rows: list[dict], media_root: Path, out_jsonl: Path, *, model
         raise ValueError("max_visual_tokens must be positive")
     if max_retries <= 0:
         raise ValueError("max_retries must be positive")
+    if batch_size <= 0:
+        raise ValueError("batch_size must be positive")
     if few_shot and few_shot_retriever is not None:
         raise ValueError("pass either static few_shot or few_shot_retriever, not both")
     few_shot_ids = [str(r["id"]) for r in few_shot or []]
@@ -376,38 +428,28 @@ def run_experiment(rows: list[dict], media_root: Path, out_jsonl: Path, *, model
     backend = (load_backend(spec, max_visual_tokens=max_visual_tokens, quantize_4bit=quantize_4bit,
                             skip_visual_4bit=skip_visual_4bit, adapter_path=adapter_str) if todo else None)
     seconds: list[float] = []
-    killed, diagnostic, max_tokens_seen = False, "", 0
-    for i, row in enumerate(todo, 1):
-        t0 = time.perf_counter()
-        raw, grid, error = "", None, None
+    killed, diagnostic, max_tokens_seen, n_batch_oom_fallbacks = False, "", 0, 0
+    processed = 0
+
+    def _finalize_item(row, raw, grid, error, elapsed, exemplar_ids, ocr_routed, prev_attempts,
+                       image, parts, effective_bs):
+        nonlocal max_tokens_seen, killed, diagnostic, processed
         truncated = fallback = False
         answer = ""
-        exemplar_ids: list[str] = []
-        ocr_routed = is_ocr_routed_zero_shot(row["question"], prompt_preset)
-        prev_attempts = int((done.get(str(row["id"])) or {}).get("attempts", 0))
-        try:
-            image = load_image_clean(media_root / row["image"])
-            if ocr_routed:
-                row_shots = None
-            else:
-                row_shots = (few_shot_retriever.retrieve(row, k=few_shot_k)
-                             if few_shot_retriever is not None else few_shot)
-            exemplar_ids = [str(r["id"]) for r in row_shots or []]
-            parts = prompt_parts(row["question"], prompt_preset, few_shot=row_shots)
-            raw, grid = backend.generate(image, parts, enable_thinking=enable_thinking, max_new_tokens=max_new_tokens)
-            if spec.supports_thinking:
-                answer, truncated = strip_think(raw)
-                truncated = truncated or (enable_thinking and "</think>" not in raw)
-            else:
-                answer = raw.strip()
-            if truncated:
-                retry, grid = backend.generate(image, parts, enable_thinking=False,
-                                               max_new_tokens=FALLBACK_MAX_NEW_TOKENS)
-                answer, fallback = strip_think(retry)[0], True
-        except Exception as exc:  # noqa: BLE001 - one bad item must not end the run
-            error = f"{type(exc).__name__}: {str(exc)[:300]}"
-            print(f"  [{str(row['id'])[:12]}] {error}")
-        elapsed = time.perf_counter() - t0
+        if error is None:
+            try:
+                if spec.supports_thinking:
+                    answer, truncated = strip_think(raw)
+                    truncated = truncated or (enable_thinking and "</think>" not in raw)
+                else:
+                    answer = raw.strip()
+                if truncated:
+                    retry, grid = backend.generate(image, parts, enable_thinking=False,
+                                                   max_new_tokens=FALLBACK_MAX_NEW_TOKENS)
+                    answer, fallback = strip_think(retry)[0], True
+            except Exception as exc:  # noqa: BLE001
+                error = f"{type(exc).__name__}: {str(exc)[:300]}"
+                print(f"  [{str(row['id'])[:12]}] {error}")
         tokens = visual_tokens_from_grid(grid, backend.merge_size) if grid else None
         if tokens is not None and tokens > max_visual_tokens:
             raise RuntimeError(f"visual-token cap not applied: image_grid_thw={grid} gives {tokens} tokens "
@@ -416,16 +458,19 @@ def run_experiment(rows: list[dict], media_root: Path, out_jsonl: Path, *, model
         append_checkpoint_record(out_jsonl, {
             "id": str(row["id"]), "raw_output": raw, "raw_answer": answer, "clean_answer": clean_tr_answer(answer),
             "attempts": prev_attempts + 1, "exemplar_ids": exemplar_ids, "ocr_routed": ocr_routed,
-            "truncated_think": truncated, "think_fallback": fallback, "image_grid_thw": grid, "visual_tokens": tokens,
-            "seconds": round(elapsed, 3), "error": error, **config,
+            "batch_size": effective_bs, "truncated_think": truncated, "think_fallback": fallback,
+            "image_grid_thw": grid, "visual_tokens": tokens, "seconds": round(elapsed, 3), "error": error,
+            **config,
         })
         seconds.append(elapsed)
-        if i % 10 == 0 or i == len(todo):
+        processed += 1
+        if processed % 10 == 0 or processed == len(todo):
             rate = statistics.mean(seconds)
-            print(f"  {i}/{len(todo)}  {rate:.1f} s/item  eta {(len(todo) - i) * rate / 60:.0f} min", flush=True)
+            print(f"  {processed}/{len(todo)}  {rate:.1f} s/item  eta {(len(todo) - processed) * rate / 60:.0f} min",
+                  flush=True)
         if kill_sec_per_item is not None:
             if error and "out of memory" in error.lower():
-                killed, diagnostic = True, f"killed: CUDA out of memory on item {i} ({error})"
+                killed, diagnostic = True, f"killed: CUDA out of memory on item {processed} ({error})"
             timed = seconds[1:]
             if len(timed) >= 2 and statistics.mean(timed) > kill_sec_per_item:
                 killed = True
@@ -433,7 +478,83 @@ def run_experiment(rows: list[dict], media_root: Path, out_jsonl: Path, *, model
                               f"exceeds the {kill_sec_per_item} s/item kill criterion for {spec.model_id}")
             if killed:
                 print(f"[run] {diagnostic}")
-                break
+
+    if todo:
+        prefetch_depth = max(4, batch_size * 2)
+        use_batch = batch_size > 1 and spec.loader != "qwen25_omni" and hasattr(backend, "generate_batch")
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            pending = [pool.submit(load_image_clean, media_root / r["image"]) for r in todo[:prefetch_depth]]
+            cursor = 0
+            while cursor < len(todo) and not killed:
+                chunk_rows = todo[cursor:cursor + (batch_size if use_batch else 1)]
+                chunk_futs = []
+                for offset in range(len(chunk_rows)):
+                    chunk_futs.append(pending.pop(0))
+                    nxt = cursor + offset + prefetch_depth
+                    if nxt < len(todo):
+                        pending.append(pool.submit(load_image_clean, media_root / todo[nxt]["image"]))
+                cursor += len(chunk_rows)
+
+                prepared = []
+                for row, fut in zip(chunk_rows, chunk_futs):
+                    ocr_routed = is_ocr_routed_zero_shot(row["question"], prompt_preset)
+                    prev_attempts = int((done.get(str(row["id"])) or {}).get("attempts", 0))
+                    try:
+                        image = fut.result()
+                        row_shots = (None if ocr_routed else (
+                            few_shot_retriever.retrieve(row, k=few_shot_k)
+                            if few_shot_retriever is not None else few_shot))
+                        exemplar_ids = [str(r["id"]) for r in row_shots or []]
+                        parts = prompt_parts(row["question"], prompt_preset, few_shot=row_shots)
+                        prepared.append((row, image, parts, exemplar_ids, ocr_routed, prev_attempts, None))
+                    except Exception as exc:  # noqa: BLE001
+                        err = f"{type(exc).__name__}: {str(exc)[:300]}"
+                        print(f"  [{str(row['id'])[:12]}] {err}")
+                        prepared.append((row, None, None, [], ocr_routed, prev_attempts, err))
+
+                valid = [item for item in prepared if item[6] is None]
+                batch_results: dict[str, tuple[str, list[list[int]] | None, float, int]] = {}
+                if use_batch and len(valid) > 1:
+                    t0 = time.perf_counter()
+                    try:
+                        outs = backend.generate_batch(
+                            [x[1] for x in valid], [x[2] for x in valid],
+                            enable_thinking=enable_thinking, max_new_tokens=max_new_tokens)
+                        per_item_s = (time.perf_counter() - t0) / len(valid)
+                        for item, (raw, grid) in zip(valid, outs):
+                            batch_results[str(item[0]["id"])] = (raw, grid, per_item_s, len(valid))
+                    except Exception as exc:  # noqa: BLE001 - fall back cleanly to bs=1 on OOM / batch error
+                        n_batch_oom_fallbacks += 1
+                        print(f"  [batch fallback #{n_batch_oom_fallbacks} -> bs=1] {type(exc).__name__}: {str(exc)[:180]}",
+                              flush=True)
+                        if hasattr(backend, "_maybe_empty_cache"):
+                            try:
+                                backend._maybe_empty_cache(force=True)
+                            except Exception:  # noqa: BLE001
+                                pass
+
+                for row, image, parts, exemplar_ids, ocr_routed, prev_attempts, prep_err in prepared:
+                    if killed:
+                        break
+                    rid = str(row["id"])
+                    if prep_err is not None:
+                        _finalize_item(row, "", None, prep_err, 0.0, exemplar_ids, ocr_routed, prev_attempts,
+                                       image, parts, 1)
+                    elif rid in batch_results:
+                        raw, grid, elapsed, eff_bs = batch_results[rid]
+                        _finalize_item(row, raw, grid, None, elapsed, exemplar_ids, ocr_routed, prev_attempts,
+                                       image, parts, eff_bs)
+                    else:
+                        t0 = time.perf_counter()
+                        raw, grid, err = "", None, None
+                        try:
+                            raw, grid = backend.generate(image, parts, enable_thinking=enable_thinking,
+                                                         max_new_tokens=max_new_tokens)
+                        except Exception as exc:  # noqa: BLE001
+                            err = f"{type(exc).__name__}: {str(exc)[:300]}"
+                            print(f"  [{rid[:12]}] {err}")
+                        _finalize_item(row, raw, grid, err, time.perf_counter() - t0, exemplar_ids, ocr_routed,
+                                       prev_attempts, image, parts, 1)
 
     records, _ = load_checkpoint_jsonl(out_jsonl)
     selected_ids = {str(r["id"]) for r in selected}
@@ -445,7 +566,8 @@ def run_experiment(rows: list[dict], media_root: Path, out_jsonl: Path, *, model
     n_degenerate = sum(1 for r in records.values() if is_degenerate_answer(r.get("clean_answer", "")))
     degenerate_rate = round(n_degenerate / len(records), 4) if records else 0.0
     meta = {
-        **config, "model_id": spec.model_id, "spec": asdict(spec),
+        **config, "model_id": spec.model_id, "spec": asdict(spec), "batch_size": batch_size,
+        "n_batch_oom_fallbacks": n_batch_oom_fallbacks,
         "max_pixels": visual_tokens_to_max_pixels(spec, max_visual_tokens), "n_selected": len(selected),
         "n_done": n_done, "n_settled": n_settled, "n_new": len(seconds), "max_retries": max_retries,
         "n_errors": sum(1 for r in records.values() if r.get("error")),

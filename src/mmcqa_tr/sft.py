@@ -10,8 +10,10 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import random
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
@@ -42,6 +44,7 @@ class SftConfig:
     target_modules: tuple[str, ...] = DEFAULT_LORA_MODULES
     quantize_4bit: bool = True
     skip_visual_4bit: bool = True
+    use_liger_kernel: bool = True
     enable_thinking: bool = False
     seed: int = 42
     max_examples: int | None = None  # optional smoke cap
@@ -124,6 +127,61 @@ def mask_prompt_labels(full_ids: list[int], prompt_ids: list[int],
     return labels
 
 
+def mask_labels_from_response_marker(full_ids: list[int], marker_ids: list[int],
+                                     pad_token_id: int | None = None) -> list[int] | None:
+    """Single-pass assistant-only masking using the last occurrence of ``marker_ids``.
+
+    Returns ``None`` if ``marker_ids`` is empty, not found, or leaves zero supervised
+    tokens (signaling the caller to fall back to two-pass ``mask_prompt_labels``).
+    """
+    if not marker_ids or len(full_ids) <= len(marker_ids):
+        return None
+    m = len(marker_ids)
+    pos = -1
+    for i in range(len(full_ids) - m, -1, -1):
+        if full_ids[i:i + m] == marker_ids:
+            pos = i
+            break
+    if pos < 0:
+        return None
+    start = pos + m
+    if start >= len(full_ids):
+        return None
+    labels = [-100] * start + list(full_ids[start:])
+    if pad_token_id is not None:
+        labels = [-100 if tok == pad_token_id else tok for tok in labels]
+    if not any(tok != -100 for tok in labels):
+        return None
+    return labels
+
+
+def _try_enable_liger_kernel(model_key: str) -> str | None:
+    """Enable liger-kernel fused CE/RMSNorm when installed and matching ``model_key``."""
+    try:
+        import liger_kernel.transformers as lkt  # type: ignore[import-not-found]
+    except ImportError:
+        return None
+    candidates = {
+        "qwen3_vl_8b": ("apply_liger_kernel_to_qwen3_vl", "apply_liger_kernel_to_qwen2_5_vl"),
+        "qwen3_vl_32b": ("apply_liger_kernel_to_qwen3_vl",),
+        "qwen3_vl_30b_a3b": ("apply_liger_kernel_to_qwen3_vl_moe", "apply_liger_kernel_to_qwen3_vl"),
+        "qwen35_9b": ("apply_liger_kernel_to_qwen3_5",),
+        "qwen35_27b": ("apply_liger_kernel_to_qwen3_5",),
+        "qwen38_27b": ("apply_liger_kernel_to_qwen3_5",),
+        "gemma4_31b": ("apply_liger_kernel_to_gemma4",),
+        "gemma4_31b_qat": ("apply_liger_kernel_to_gemma4",),
+    }.get(model_key, ())
+    for fn_name in candidates:
+        fn = getattr(lkt, fn_name, None)
+        if callable(fn):
+            try:
+                fn()
+                return fn_name
+            except Exception:  # noqa: BLE001
+                continue
+    return None
+
+
 def compute_checkpoint_schedule(n_examples: int, epochs: float, save_every_epochs: float,
                                 grad_accum_steps: int) -> list[tuple[int, str]]:
     """Return sorted ``(optimizer_step, tag)`` milestones (e.g. ``epoch_0.5``, ``epoch_1.0``)."""
@@ -203,9 +261,14 @@ def train_qlora_sft(
         return {"output_dir": str(output_dir), "checkpoints": [str(p) for p in expected_ckpts],
                 "config": asdict(config), "skipped": True}
 
+    os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
     release_models()
     random.seed(config.seed)
     torch.manual_seed(config.seed)
+
+    liger_applied = _try_enable_liger_kernel(config.model_key) if config.use_liger_kernel else None
+    if liger_applied:
+        print(f"[sft] enabled liger-kernel fused CE/norms via {liger_applied}", flush=True)
 
     major, minor = torch.cuda.get_device_capability(0)
     dtype_name = select_compute_dtype(major)
@@ -270,6 +333,12 @@ def train_qlora_sft(
                 setattr(ip, attr, value)
     pad_id = getattr(processor.tokenizer, "pad_token_id", None)
     think_kw = {"enable_thinking": config.enable_thinking} if spec.supports_thinking else {}
+    # Extract exact assistant-start token sequence once so each training step encodes the image only ONCE.
+    probe_user = [{"role": "user", "content": [{"type": "text", "text": "X"}]}]
+    txt_no_gen = processor.apply_chat_template(probe_user, add_generation_prompt=False, tokenize=False, **think_kw)
+    txt_with_gen = processor.apply_chat_template(probe_user, add_generation_prompt=True, tokenize=False, **think_kw)
+    marker_str = txt_with_gen[len(txt_no_gen):] if txt_with_gen.startswith(txt_no_gen) else ""
+    marker_ids = processor.tokenizer.encode(marker_str, add_special_tokens=False) if marker_str else []
 
     total_examples = int(math.ceil(len(rows) * config.epochs))
     total_opt_steps = schedule[-1][0]
@@ -318,63 +387,74 @@ def train_qlora_sft(
     saved_ckpts: list[str] = [str(output_dir / tag) for step, tag in schedule
                               if step <= resume_step and (output_dir / tag / "adapter_config.json").exists()]
     t_start = time.perf_counter()
+    prefetch_depth = 4
 
-    for idx, row in enumerate(stream, 1):
-        try:
-            image = load_image_clean(media_root / row["image"])
-            prompt_msgs, full_msgs = build_sft_messages(row["question"], row["answer"], config.prompt_preset)
-            prompt_txt = processor.apply_chat_template(prompt_msgs, add_generation_prompt=True, tokenize=False, **think_kw)
-            full_txt = processor.apply_chat_template(full_msgs, add_generation_prompt=False, tokenize=False, **think_kw)
-            prompt_in = processor(text=[prompt_txt], images=[image], return_tensors="pt")
-            full_in = processor(text=[full_txt], images=[image], return_tensors="pt")
-            labels_list = mask_prompt_labels(
-                full_in["input_ids"][0].tolist(), prompt_in["input_ids"][0].tolist(), pad_token_id=pad_id)
-            full_in = {k: v.to(model.device) for k, v in full_in.items()}
-            if "pixel_values" in full_in:
-                full_in["pixel_values"] = full_in["pixel_values"].to(dtype)
-            full_in["labels"] = torch.tensor([labels_list], dtype=torch.long, device=model.device)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        pending = [pool.submit(load_image_clean, media_root / r["image"]) for r in stream[:prefetch_depth]]
+        for idx, row in enumerate(stream, 1):
+            fut = pending.pop(0)
+            nxt = idx - 1 + prefetch_depth
+            if nxt < len(stream):
+                pending.append(pool.submit(load_image_clean, media_root / stream[nxt]["image"]))
+            try:
+                image = fut.result()
+                prompt_msgs, full_msgs = build_sft_messages(row["question"], row["answer"], config.prompt_preset)
+                full_txt = processor.apply_chat_template(full_msgs, add_generation_prompt=False, tokenize=False, **think_kw)
+                full_in = processor(text=[full_txt], images=[image], return_tensors="pt")
+                full_ids = full_in["input_ids"][0].tolist()
+                labels_list = mask_labels_from_response_marker(full_ids, marker_ids, pad_token_id=pad_id)
+                if labels_list is None:
+                    # Fallback to two-pass prefix masking if a chat template has no clean assistant marker.
+                    prompt_txt = processor.apply_chat_template(prompt_msgs, add_generation_prompt=True, tokenize=False, **think_kw)
+                    prompt_in = processor(text=[prompt_txt], images=[image], return_tensors="pt")
+                    labels_list = mask_prompt_labels(full_ids, prompt_in["input_ids"][0].tolist(), pad_token_id=pad_id)
+                    del prompt_in
+                full_in = {k: v.to(model.device) for k, v in full_in.items()}
+                if "pixel_values" in full_in:
+                    full_in["pixel_values"] = full_in["pixel_values"].to(dtype)
+                full_in["labels"] = torch.tensor([labels_list], dtype=torch.long, device=model.device)
 
-            with torch.amp.autocast("cuda", dtype=dtype):
-                loss = model(**full_in).loss
-            if not torch.isfinite(loss):
-                raise RuntimeError(f"non-finite loss {float(loss.item())}")
-            (loss / config.grad_accum_steps).backward()
-            running_loss += float(loss.item())
-            loss_count += 1
-            accum_count += 1
-            del prompt_in, full_in, loss
-        except Exception as exc:  # noqa: BLE001
-            skipped_items += 1
-            print(f"  [sft skip #{skipped_items}] id={str(row['id'])[:12]}: {type(exc).__name__}: {str(exc)[:180]}")
-            torch.cuda.empty_cache()
+                with torch.amp.autocast("cuda", dtype=dtype):
+                    loss = model(**full_in).loss
+                if not torch.isfinite(loss):
+                    raise RuntimeError(f"non-finite loss {float(loss.item())}")
+                (loss / config.grad_accum_steps).backward()
+                running_loss += float(loss.item())
+                loss_count += 1
+                accum_count += 1
+                del full_in, loss
+            except Exception as exc:  # noqa: BLE001
+                skipped_items += 1
+                print(f"  [sft skip #{skipped_items}] id={str(row['id'])[:12]}: {type(exc).__name__}: {str(exc)[:180]}")
+                torch.cuda.empty_cache()
 
-        is_last = idx == len(stream)
-        if accum_count >= config.grad_accum_steps or (is_last and accum_count > 0):
-            torch.nn.utils.clip_grad_norm_(trainable_params, config.max_grad_norm)
-            optimizer.step()
-            scheduler.step()
-            optimizer.zero_grad(set_to_none=True)
-            opt_step += 1
-            accum_count = 0
+            is_last = idx == len(stream)
+            if accum_count >= config.grad_accum_steps or (is_last and accum_count > 0):
+                torch.nn.utils.clip_grad_norm_(trainable_params, config.max_grad_norm)
+                optimizer.step()
+                scheduler.step()
+                optimizer.zero_grad(set_to_none=True)
+                opt_step += 1
+                accum_count = 0
 
-            if opt_step % log_every_steps == 0 or opt_step == resume_step + 1 or opt_step in schedule_map:
-                avg_loss = running_loss / max(1, loss_count)
-                elapsed_min = (time.perf_counter() - t_start) / 60.0
-                steps_this_session = max(1, opt_step - resume_step)
-                eta_min = elapsed_min * max(0, total_opt_steps - opt_step) / steps_this_session
-                lr_now = scheduler.get_last_lr()[0]
-                print(f"  step {opt_step:4d}/{total_opt_steps} | loss={avg_loss:.4f} | lr={lr_now:.2e} | "
-                      f"elapsed={elapsed_min:.1f}m eta={eta_min:.1f}m | skipped={skipped_items}", flush=True)
-                loss_history.append({"step": opt_step, "loss": round(avg_loss, 5), "lr": lr_now})
-                running_loss, loss_count = 0.0, 0
+                if opt_step % log_every_steps == 0 or opt_step == resume_step + 1 or opt_step in schedule_map:
+                    avg_loss = running_loss / max(1, loss_count)
+                    elapsed_min = (time.perf_counter() - t_start) / 60.0
+                    steps_this_session = max(1, opt_step - resume_step)
+                    eta_min = elapsed_min * max(0, total_opt_steps - opt_step) / steps_this_session
+                    lr_now = scheduler.get_last_lr()[0]
+                    print(f"  step {opt_step:4d}/{total_opt_steps} | loss={avg_loss:.4f} | lr={lr_now:.2e} | "
+                          f"elapsed={elapsed_min:.1f}m eta={eta_min:.1f}m | skipped={skipped_items}", flush=True)
+                    loss_history.append({"step": opt_step, "loss": round(avg_loss, 5), "lr": lr_now})
+                    running_loss, loss_count = 0.0, 0
 
-            if opt_step in schedule_map:
-                tag = schedule_map[opt_step]
-                ckpt_dir = output_dir / tag
-                ckpt_dir.mkdir(parents=True, exist_ok=True)
-                model.save_pretrained(ckpt_dir)
-                saved_ckpts.append(str(ckpt_dir))
-                print(f"[sft] saved adapter checkpoint -> {ckpt_dir}", flush=True)
+                if opt_step in schedule_map:
+                    tag = schedule_map[opt_step]
+                    ckpt_dir = output_dir / tag
+                    ckpt_dir.mkdir(parents=True, exist_ok=True)
+                    model.save_pretrained(ckpt_dir)
+                    saved_ckpts.append(str(ckpt_dir))
+                    print(f"[sft] saved adapter checkpoint -> {ckpt_dir}", flush=True)
 
     meta = {
         "config": asdict(config),

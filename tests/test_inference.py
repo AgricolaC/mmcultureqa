@@ -18,7 +18,7 @@ from mmcqa_tr.inference import (
     visual_tokens_to_max_pixels,
 )
 
-HEAVY = ["torch", "transformers", "bitsandbytes", "bert_score", "qwen_omni_utils", "accelerate", "peft"]
+HEAVY = ["torch", "transformers", "bitsandbytes", "bert_score", "qwen_omni_utils", "accelerate", "peft", "liger_kernel"]
 
 
 # ----------------------------------------------------------------------------- lazy imports
@@ -70,12 +70,14 @@ def test_model_presets():
         "qwen35_35b_a3b",
         "qwen38_27b",
         "gemma4_31b",
+        "gemma4_31b_qat",
         "gemma4_26b_a4b",
     }
-    omni, vl, vl30, vl32, q9, q27, q35, q38, g31, g26 = (
+    omni, vl, vl30, vl32, q9, q27, q35, q38, g31, g31q, g26 = (
         MODEL_PRESETS[k]
         for k in ("qwen25_omni_3b", "qwen3_vl_8b", "qwen3_vl_30b_a3b", "qwen3_vl_32b",
-                  "qwen35_9b", "qwen35_27b", "qwen35_35b_a3b", "qwen38_27b", "gemma4_31b", "gemma4_26b_a4b")
+                  "qwen35_9b", "qwen35_27b", "qwen35_35b_a3b", "qwen38_27b",
+                  "gemma4_31b", "gemma4_31b_qat", "gemma4_26b_a4b")
     )
     assert isinstance(omni, ModelSpec)
     assert (omni.model_id, omni.patch_px, omni.default_visual_tokens, omni.high_res_visual_tokens, omni.loader,
@@ -92,6 +94,8 @@ def test_model_presets():
         "Qwen/Qwen3.5-35B-A3B", 768, 1536, True)
     assert (q38.model_id, q38.high_res_visual_tokens, q38.supports_thinking) == ("Qwen/Qwen3.8-27B", 1536, True)
     assert (g31.model_id, g31.high_res_visual_tokens, g31.supports_thinking) == ("google/gemma-4-31B-it", 1536, False)
+    assert (g31q.model_id, g31q.high_res_visual_tokens, g31q.supports_thinking) == (
+        "google/gemma-4-31B-it-qat-w4a16-ct", 1280, False)
     assert (g26.model_id, g26.high_res_visual_tokens, g26.supports_thinking) == ("google/gemma-4-26B-A4B-it", 1536, False)
 
 
@@ -503,3 +507,38 @@ def test_gpu_sprint_profile_adapts_across_t4_l4_a100_g4():
 
     g4 = inference.gpu_sprint_profile(95.0, (12, 0))
     assert g4["tier"] == "large_gpu_80gb_plus" and g4["dtype"] == "bfloat16" and g4["high_res_vt"] == 1536
+
+
+def test_run_experiment_batched_oom_fallback_and_batch_size_resume(media, tmp_path, monkeypatch):
+    root, rows = media
+    out = tmp_path / "batched.jsonl"
+
+    class BatchBackend(FakeBackend):
+        def __init__(self, fail_first_batch=False):
+            super().__init__()
+            self.fail_first_batch = fail_first_batch
+            self.batch_calls = 0
+
+        def generate_batch(self, images, parts_list, *, enable_thinking, max_new_tokens):
+            self.batch_calls += 1
+            if self.fail_first_batch and self.batch_calls == 1:
+                raise RuntimeError("CUDA out of memory")
+            return [self.generate(img, parts, enable_thinking=enable_thinking, max_new_tokens=max_new_tokens)
+                    for img, parts in zip(images, parts_list)]
+
+    # Start with bs=1 for first 2 items, then resume at bs=2 with an OOM on first batch (ADR 0002 Q5=A).
+    _use(monkeypatch, BatchBackend())
+    s1 = run_experiment(rows, root, out, model_key="qwen3_vl_8b", prompt_preset="concise_tr",
+                        max_visual_tokens=1280, limit=2, batch_size=1)
+    assert s1["n_done"] == 2
+
+    b2 = BatchBackend(fail_first_batch=True)
+    _use(monkeypatch, b2)
+    s2 = run_experiment(rows, root, out, model_key="qwen3_vl_8b", prompt_preset="concise_tr",
+                        max_visual_tokens=1280, limit=6, batch_size=2)
+    assert s2["n_done"] == 6 and s2["n_errors"] == 0
+    assert s2["n_batch_oom_fallbacks"] == 1 and b2.batch_calls == 2
+    recs, _ = load_checkpoint_jsonl(out)
+    assert recs["r0"]["batch_size"] == 1
+    assert recs["r2"]["batch_size"] == 1  # fell back to bs=1 on OOM
+    assert recs["r4"]["batch_size"] == 2  # succeeded in batched mode

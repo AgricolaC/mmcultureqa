@@ -82,3 +82,18 @@ def test_find_resume_checkpoint_picks_latest_saved_adapter(tmp_path):
     (tmp_path / "epoch_1").mkdir()
     (tmp_path / "epoch_1" / "adapter_config.json").write_text("{}")
     assert find_resume_checkpoint(tmp_path, sched) == (617, "epoch_1", tmp_path / "epoch_1")
+
+
+def test_mask_labels_from_response_marker_uses_last_occurrence_and_falls_back():
+    from mmcqa_tr.sft import mask_labels_from_response_marker
+
+    # Marker [90, 91] appears twice (once in prompt text, once before assistant answer) -> uses last!
+    full = [1, 90, 91, 2, 3, 90, 91, 40, 50, 0]
+    assert mask_labels_from_response_marker(full, [90, 91], pad_token_id=0) == [
+        -100, -100, -100, -100, -100, -100, -100, 40, 50, -100
+    ]
+    # Missing marker -> returns None so caller falls back to two-pass masking
+    assert mask_labels_from_response_marker([1, 2, 3, 4], [90, 91]) is None
+    # Nothing after marker -> returns None
+    assert mask_labels_from_response_marker([1, 2, 90, 91], [90, 91]) is None
+    assert mask_labels_from_response_marker([1, 2, 90, 91, 0], [90, 91], pad_token_id=0) is None
