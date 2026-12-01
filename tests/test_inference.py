@@ -18,7 +18,7 @@ from mmcqa_tr.inference import (
     visual_tokens_to_max_pixels,
 )
 
-HEAVY = ["torch", "transformers", "bitsandbytes", "bert_score", "qwen_omni_utils", "accelerate"]
+HEAVY = ["torch", "transformers", "bitsandbytes", "bert_score", "qwen_omni_utils", "accelerate", "peft"]
 
 
 # ----------------------------------------------------------------------------- lazy imports
@@ -28,7 +28,8 @@ def test_importing_every_module_pulls_no_ml_library(tmp_path):
         (tmp_path / name).mkdir()
         (tmp_path / name / "__init__.py").write_text(f"raise ImportError('{name} imported eagerly')\n")
     code = ("import sys, mmcqa_tr, mmcqa_tr.postprocess, mmcqa_tr.data, mmcqa_tr.prompts, "
-            "mmcqa_tr.checkpoint, mmcqa_tr.eval_utils, mmcqa_tr.inference, mmcqa_tr.retriever\n"
+            "mmcqa_tr.checkpoint, mmcqa_tr.eval_utils, mmcqa_tr.inference, mmcqa_tr.retriever, "
+            "mmcqa_tr.mbr, mmcqa_tr.sft\n"
             f"print([m for m in {HEAVY!r} if m in sys.modules])")
     proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True,
                           env={"PYTHONPATH": str(tmp_path), "PATH": ""}, check=False)
@@ -59,14 +60,31 @@ def test_select_compute_dtype_without_turing_guard_reproduces_official_bf16():
 
 
 def test_model_presets():
-    assert set(MODEL_PRESETS) == {"qwen25_omni_3b", "qwen3_vl_8b", "qwen35_9b", "qwen35_35b_a3b"}
-    omni, vl, q9, q35 = (MODEL_PRESETS[k] for k in ("qwen25_omni_3b", "qwen3_vl_8b", "qwen35_9b", "qwen35_35b_a3b"))
+    assert set(MODEL_PRESETS) == {
+        "qwen25_omni_3b",
+        "qwen3_vl_8b",
+        "qwen3_vl_30b_a3b",
+        "qwen3_vl_32b",
+        "qwen35_9b",
+        "qwen35_27b",
+        "qwen35_35b_a3b",
+    }
+    omni, vl, vl30, vl32, q9, q27, q35 = (
+        MODEL_PRESETS[k]
+        for k in ("qwen25_omni_3b", "qwen3_vl_8b", "qwen3_vl_30b_a3b", "qwen3_vl_32b",
+                  "qwen35_9b", "qwen35_27b", "qwen35_35b_a3b")
+    )
     assert isinstance(omni, ModelSpec)
     assert (omni.model_id, omni.patch_px, omni.default_visual_tokens, omni.high_res_visual_tokens, omni.loader,
             omni.supports_thinking) == ("Qwen/Qwen2.5-Omni-3B", 28, 512, 1024, "qwen25_omni", False)
     assert (vl.model_id, vl.patch_px, vl.default_visual_tokens, vl.high_res_visual_tokens, vl.loader,
             vl.supports_thinking) == ("Qwen/Qwen3-VL-8B-Instruct", 32, 512, 1280, "auto_vlm", False)
+    assert (vl30.model_id, vl30.high_res_visual_tokens, vl30.supports_thinking) == (
+        "Qwen/Qwen3-VL-30B-A3B-Instruct", 1536, False)
+    assert (vl32.model_id, vl32.high_res_visual_tokens, vl32.supports_thinking) == (
+        "Qwen/Qwen3-VL-32B-Instruct", 1536, False)
     assert (q9.model_id, q9.patch_px, q9.loader, q9.supports_thinking) == ("Qwen/Qwen3.5-9B", 32, "auto_vlm", True)
+    assert (q27.model_id, q27.high_res_visual_tokens, q27.supports_thinking) == ("Qwen/Qwen3.5-27B", 1536, True)
     assert (q35.model_id, q35.default_visual_tokens, q35.high_res_visual_tokens, q35.supports_thinking) == (
         "Qwen/Qwen3.5-35B-A3B", 768, 1536, True)
 
@@ -109,8 +127,8 @@ def media(tmp_path):
 def _use(monkeypatch, backend):
     loads = []
 
-    def fake_load(spec, *, max_visual_tokens, quantize_4bit, skip_visual_4bit=True):
-        loads.append((spec.model_id, max_visual_tokens, quantize_4bit, skip_visual_4bit))
+    def fake_load(spec, *, max_visual_tokens, quantize_4bit, skip_visual_4bit=True, adapter_path=None):
+        loads.append((spec.model_id, max_visual_tokens, quantize_4bit, skip_visual_4bit, adapter_path))
         return backend
 
     monkeypatch.setattr(inference, "load_backend", fake_load)
@@ -124,7 +142,7 @@ def test_run_experiment_writes_raw_and_clean_and_meta(media, tmp_path, monkeypat
     out = tmp_path / "runs" / "run0.jsonl"
     summary = run_experiment(rows, root, out, model_key="qwen25_omni_3b", prompt_preset="official_notebook",
                              max_visual_tokens=512, limit=4)
-    assert loads == [("Qwen/Qwen2.5-Omni-3B", 512, True, True)]
+    assert loads == [("Qwen/Qwen2.5-Omni-3B", 512, True, True, None)]
     records, dropped = load_checkpoint_jsonl(out)
     assert dropped == 0 and sorted(records) == ["r0", "r1", "r2", "r3"]
     rec = records["r0"]
@@ -447,3 +465,20 @@ def test_run_experiment_ocr_routed_skips_exemplars_only_for_ocr_questions(media,
     assert len(seen_parts[0]) == 2 and "bir ila üç kelime" in seen_parts[0][1]
     assert recs["r1"]["ocr_routed"] is False and len(recs["r1"]["exemplar_ids"]) == 2
     assert len(seen_parts[1]) == 3 and "single word or short phrase" in seen_parts[1][2]
+
+
+def test_run_experiment_guards_adapter_path_and_legacy_none(media, tmp_path, monkeypatch):
+    root, rows = media
+    adp_a = tmp_path / "adp_a"
+    adp_b = tmp_path / "adp_b"
+    out = tmp_path / "adp.jsonl"
+    loads = _use(monkeypatch, FakeBackend())
+    run_experiment(rows, root, out, model_key="qwen3_vl_8b", prompt_preset="vlmeval_en_tr",
+                   max_visual_tokens=1280, adapter_path=adp_a, limit=1)
+    assert loads[-1][4] == str(adp_a.resolve())
+    with pytest.raises(ValueError, match="different config"):
+        run_experiment(rows, root, out, model_key="qwen3_vl_8b", prompt_preset="vlmeval_en_tr",
+                       max_visual_tokens=1280, adapter_path=adp_b, limit=2)
+    with pytest.raises(ValueError, match="different config"):
+        run_experiment(rows, root, out, model_key="qwen3_vl_8b", prompt_preset="vlmeval_en_tr",
+                       max_visual_tokens=1280, adapter_path=None, limit=2)

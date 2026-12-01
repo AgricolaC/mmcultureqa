@@ -1,0 +1,71 @@
+import pytest
+
+from mmcqa_tr.sft import (
+    DEFAULT_LORA_MODULES,
+    MOE_ATTN_LORA_MODULES,
+    build_sft_messages,
+    compute_checkpoint_schedule,
+    mask_prompt_labels,
+    recommended_sft_config,
+    validate_no_split_leakage,
+)
+
+
+def test_recommended_sft_config_adapts_to_gpu_vram_and_moe():
+    c80 = recommended_sft_config("qwen3_vl_8b", 80.0)
+    assert c80.quantize_4bit is False and c80.max_visual_tokens == 1280
+    assert c80.target_modules == DEFAULT_LORA_MODULES
+
+    c40 = recommended_sft_config("qwen3_vl_8b", 40.0)
+    assert c40.quantize_4bit is True and c40.max_visual_tokens == 1024
+
+    c32 = recommended_sft_config("qwen3_vl_32b", 80.0)
+    assert c32.quantize_4bit is True and c32.learning_rate == 5e-5
+
+    cmoe = recommended_sft_config("qwen3_vl_30b_a3b", 40.0)
+    assert cmoe.target_modules == MOE_ATTN_LORA_MODULES
+
+
+def test_validate_no_split_leakage_catches_id_and_image_overlap():
+    tr = [{"id": "t1", "image": "images/a.jpg"}, {"id": "t2", "image": "images/b.jpg"}]
+    ev_ok = [{"id": "d1", "image": "images/c.jpg"}]
+    validate_no_split_leakage(tr, ev_ok)
+
+    with pytest.raises(ValueError, match="id leakage"):
+        validate_no_split_leakage(tr, [{"id": "t1", "image": "images/z.jpg"}])
+    with pytest.raises(ValueError, match="image leakage"):
+        validate_no_split_leakage(tr, [{"id": "d2", "image": "images/b.jpg"}])
+
+
+def test_build_sft_messages_and_rejects_few_shot_preset():
+    prompt_m, full_m = build_sft_messages("Kaç minare var?", " 2 ", preset="vlmeval_en_tr")
+    assert len(prompt_m) == 1 and prompt_m[0]["role"] == "user"
+    assert len(full_m) == 2 and full_m[1] == {"role": "assistant", "content": [{"type": "text", "text": "2"}]}
+    with pytest.raises(ValueError, match="zero-shot"):
+        build_sft_messages("Kaç?", "2", preset="dynamic_fewshot_tr")
+
+
+def test_mask_prompt_labels_exact_and_1tok_bpe_boundary():
+    # Exact prefix match
+    labels = mask_prompt_labels([10, 20, 30, 40, 50], [10, 20, 30])
+    assert labels == [-100, -100, -100, 40, 50]
+    # 1-token boundary merge tolerance (last prompt token merged with first answer token)
+    labels_bpe = mask_prompt_labels([10, 20, 99, 50], [10, 20, 30])
+    assert labels_bpe == [-100, -100, 99, 50]
+    # Pad tokens masked too
+    labels_pad = mask_prompt_labels([10, 20, 40, 0], [10, 20], pad_token_id=0)
+    assert labels_pad == [-100, -100, 40, -100]
+    # Larger prefix mismatch raises loudly
+    with pytest.raises(ValueError, match="prefix mismatch"):
+        mask_prompt_labels([10, 99, 98, 40, 50], [10, 20, 30])
+    # All masked raises loudly
+    with pytest.raises(ValueError, match="zero supervised"):
+        mask_prompt_labels([10, 20, 0], [10, 20], pad_token_id=0)
+
+
+def test_compute_checkpoint_schedule_half_epochs():
+    sched = compute_checkpoint_schedule(n_examples=9868, epochs=2.0, save_every_epochs=0.5, grad_accum_steps=16)
+    tags = [t for _, t in sched]
+    steps = [s for s, _ in sched]
+    assert tags == ["epoch_0.5", "epoch_1", "epoch_1.5", "epoch_2"]
+    assert steps == sorted(steps) and steps[-1] == 1234

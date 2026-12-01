@@ -1,0 +1,348 @@
+"""QLoRA / LoRA supervised fine-tuning on ``qa_turkey_tr`` ``train_tr`` (9,868 rows).
+
+Uses a direct PyTorch gradient-accumulation loop rather than ``trl.SFTTrainer`` to avoid
+variable-resolution ``pixel_values`` / ``image_grid_thw`` collator mismatches across
+Qwen3-VL and Qwen3.5. Top-level imports are stdlib + local pure helpers so macOS tests
+never import ``torch``, ``transformers``, ``peft`` or ``bitsandbytes``.
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import random
+import time
+from dataclasses import asdict, dataclass
+from pathlib import Path
+
+from .data import load_image_clean
+from .inference import MODEL_PRESETS, VISUAL_SKIP_MODULES, release_models, select_compute_dtype, visual_tokens_to_max_pixels
+from .prompts import FEW_SHOT_PRESETS, prompt_parts
+
+DEFAULT_LORA_MODULES = ("q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj")
+MOE_ATTN_LORA_MODULES = ("q_proj", "k_proj", "v_proj", "o_proj")
+MOE_MODEL_KEYS = {"qwen3_vl_30b_a3b", "qwen35_35b_a3b"}
+
+
+@dataclass(frozen=True)
+class SftConfig:
+    model_key: str = "qwen3_vl_8b"
+    prompt_preset: str = "vlmeval_en_tr"
+    max_visual_tokens: int = 1024
+    epochs: float = 2.0
+    save_every_epochs: float = 0.5
+    grad_accum_steps: int = 16
+    learning_rate: float = 1e-4
+    warmup_ratio: float = 0.05
+    weight_decay: float = 0.01
+    max_grad_norm: float = 1.0
+    lora_r: int = 16
+    lora_alpha: int = 32
+    lora_dropout: float = 0.05
+    target_modules: tuple[str, ...] = DEFAULT_LORA_MODULES
+    quantize_4bit: bool = True
+    skip_visual_4bit: bool = True
+    enable_thinking: bool = False
+    seed: int = 42
+    max_examples: int | None = None  # optional smoke cap
+
+
+def recommended_sft_config(model_key: str, gpu_mem_gb: float, **overrides) -> SftConfig:
+    """Auto-select safe A100-40GB / A100-80GB / L4-24GB QLoRA defaults for ``model_key``."""
+    if model_key not in MODEL_PRESETS:
+        raise KeyError(f"unknown model_key {model_key!r}")
+    is_moe = model_key in MOE_MODEL_KEYS
+    is_small = model_key in {"qwen3_vl_8b", "qwen35_9b"}
+    quantize_4bit = not (is_small and gpu_mem_gb >= 70.0)
+    max_vt = 1280 if (is_small and gpu_mem_gb >= 70.0) else (1024 if gpu_mem_gb >= 35.0 else 768)
+    target_modules = MOE_ATTN_LORA_MODULES if is_moe else DEFAULT_LORA_MODULES
+    lr = 5e-5 if not is_small else 1e-4
+    base = dict(
+        model_key=model_key,
+        max_visual_tokens=max_vt,
+        quantize_4bit=quantize_4bit,
+        target_modules=target_modules,
+        learning_rate=lr,
+    )
+    base.update(overrides)
+    return SftConfig(**base)
+
+
+def validate_no_split_leakage(train_rows: list[dict], eval_rows: list[dict]) -> None:
+    """Hard-fail if any id or image path overlaps between ``train_rows`` and ``eval_rows``."""
+    train_ids = {str(r["id"]) for r in train_rows}
+    eval_ids = {str(r["id"]) for r in eval_rows}
+    shared_ids = train_ids & eval_ids
+    if shared_ids:
+        raise ValueError(f"train/eval id leakage: {len(shared_ids)} shared ids (e.g. {sorted(shared_ids)[:3]})")
+    train_imgs = {str(r.get("image", "")) for r in train_rows if r.get("image")}
+    eval_imgs = {str(r.get("image", "")) for r in eval_rows if r.get("image")}
+    shared_imgs = train_imgs & eval_imgs
+    if shared_imgs:
+        raise ValueError(f"train/eval image leakage: {len(shared_imgs)} shared images (e.g. {sorted(shared_imgs)[:3]})")
+
+
+def build_sft_messages(question: str, answer: str, preset: str = "vlmeval_en_tr") -> tuple[list[dict], list[dict]]:
+    """Return ``(prompt_messages, full_messages)`` using a zero-shot prompt preset."""
+    if preset in FEW_SHOT_PRESETS:
+        raise ValueError(f"SFT uses zero-shot presets (e.g. 'vlmeval_en_tr' or 'concise_tr'), got {preset!r}")
+    parts = prompt_parts(question, preset)
+    user_content = [{"type": "image"}] + [{"type": "text", "text": t} for t in parts]
+    prompt_messages = [{"role": "user", "content": user_content}]
+    full_messages = prompt_messages + [{"role": "assistant", "content": [{"type": "text", "text": str(answer).strip()}]}]
+    return prompt_messages, full_messages
+
+
+def mask_prompt_labels(full_ids: list[int], prompt_ids: list[int],
+                       pad_token_id: int | None = None) -> list[int]:
+    """Return labels with every prompt token and pad token masked to ``-100``.
+
+    Allows a 1-token boundary tolerance in case a tokenizer merges the final prompt
+    newline with the first answer token, while guaranteeing every non-answer token is
+    masked and at least one answer/EOS token remains unmasked.
+    """
+    if not prompt_ids or len(full_ids) <= len(prompt_ids):
+        raise ValueError(f"full_ids (len={len(full_ids)}) must be strictly longer than prompt_ids (len={len(prompt_ids)})")
+    lcp = 0
+    limit = min(len(full_ids), len(prompt_ids))
+    while lcp < limit and full_ids[lcp] == prompt_ids[lcp]:
+        lcp += 1
+    if lcp < len(prompt_ids) - 1:
+        raise ValueError(f"prompt prefix mismatch during SFT masking: matched {lcp}/{len(prompt_ids)} tokens")
+    labels = [-100] * lcp + list(full_ids[lcp:])
+    if pad_token_id is not None:
+        labels = [-100 if tok == pad_token_id else tok for tok in labels]
+    if not any(tok != -100 for tok in labels):
+        raise ValueError("SFT label masking produced zero supervised tokens")
+    return labels
+
+
+def compute_checkpoint_schedule(n_examples: int, epochs: float, save_every_epochs: float,
+                                grad_accum_steps: int) -> list[tuple[int, str]]:
+    """Return sorted ``(optimizer_step, tag)`` milestones (e.g. ``epoch_0.5``, ``epoch_1.0``)."""
+    if n_examples <= 0 or epochs <= 0 or grad_accum_steps <= 0:
+        raise ValueError("n_examples, epochs and grad_accum_steps must be positive")
+    total_examples = int(math.ceil(n_examples * epochs))
+    total_opt_steps = max(1, math.ceil(total_examples / grad_accum_steps))
+    if save_every_epochs <= 0:
+        return [(total_opt_steps, f"epoch_{epochs:g}")]
+
+    milestones: dict[int, str] = {}
+    k = 1
+    while True:
+        ep = round(k * save_every_epochs, 4)
+        if ep >= epochs - 1e-6:
+            milestones[total_opt_steps] = f"epoch_{epochs:g}"
+            break
+        step = max(1, min(total_opt_steps, int(round((n_examples * ep) / grad_accum_steps))))
+        milestones[step] = f"epoch_{ep:g}"
+        k += 1
+    return sorted(milestones.items())
+
+
+def train_qlora_sft(
+    train_rows: list[dict],
+    media_root: Path,
+    output_dir: Path,
+    config: SftConfig,
+    *,
+    eval_rows: list[dict] | None = None,
+    log_every_steps: int = 25,
+) -> dict:
+    """Fine-tune a PEFT LoRA adapter on ``train_rows`` and save 0.5-epoch checkpoints.
+
+    Checkpoints are written to ``output_dir / <tag>`` (e.g. ``epoch_0.5``, ``epoch_1.0``)
+    along with ``sft_meta.json``. Existing completed runs with all scheduled checkpoints
+    return immediately without retraining.
+    """
+    import torch
+    import transformers
+    from peft import LoraConfig, get_peft_model, prepare_model_for_kbit_training
+
+    if not torch.cuda.is_available():
+        raise RuntimeError("QLoRA SFT requires a CUDA GPU (Colab Pro A100 / L4).")
+    if eval_rows is not None:
+        validate_no_split_leakage(train_rows, eval_rows)
+
+    spec = MODEL_PRESETS[config.model_key]
+    if spec.loader != "auto_vlm":
+        raise ValueError(f"SFT supports auto_vlm presets (Qwen3-VL / Qwen3.5), got {config.model_key!r}")
+
+    rows = [r for r in train_rows if str(r.get("answer", "")).strip()]
+    if config.max_examples:
+        rows = rows[:config.max_examples]
+    if not rows:
+        raise ValueError("no valid train_rows with non-empty answers")
+
+    output_dir = Path(output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    schedule = compute_checkpoint_schedule(len(rows), config.epochs, config.save_every_epochs, config.grad_accum_steps)
+    schedule_map = dict(schedule)
+    expected_ckpts = [output_dir / tag for _, tag in schedule]
+    if all((p / "adapter_config.json").exists() for p in expected_ckpts):
+        print(f"[sft] all {len(expected_ckpts)} checkpoints already exist in {output_dir}; skipping training")
+        return {"output_dir": str(output_dir), "checkpoints": [str(p) for p in expected_ckpts],
+                "config": asdict(config), "skipped": True}
+
+    release_models()
+    random.seed(config.seed)
+    torch.manual_seed(config.seed)
+
+    major, minor = torch.cuda.get_device_capability(0)
+    dtype_name = select_compute_dtype(major)
+    dtype = getattr(torch, dtype_name)
+    max_pixels = visual_tokens_to_max_pixels(spec, config.max_visual_tokens)
+
+    quant = None
+    if config.quantize_4bit:
+        quant_kwargs = dict(load_in_4bit=True, bnb_4bit_quant_type="nf4",
+                            bnb_4bit_compute_dtype=dtype, bnb_4bit_use_double_quant=True)
+        if config.skip_visual_4bit:
+            quant_kwargs["llm_int8_skip_modules"] = list(VISUAL_SKIP_MODULES)
+        quant = transformers.BitsAndBytesConfig(**quant_kwargs)
+
+    major_tf = tuple(int(x) for x in transformers.__version__.split(".")[:2])
+    dtype_kw = {"dtype": dtype} if major_tf >= (4, 56) else {"torch_dtype": dtype}
+    model = transformers.AutoModelForImageTextToText.from_pretrained(
+        spec.model_id, device_map="auto", quantization_config=quant, attn_implementation="sdpa", **dtype_kw)
+    model.config.use_cache = False
+
+    if config.quantize_4bit:
+        model = prepare_model_for_kbit_training(model, use_gradient_checkpointing=True,
+                                                gradient_checkpointing_kwargs={"use_reentrant": False})
+    else:
+        model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+        model.enable_input_require_grads()
+
+    lora_cfg = LoraConfig(
+        r=config.lora_r,
+        lora_alpha=config.lora_alpha,
+        lora_dropout=config.lora_dropout,
+        bias="none",
+        task_type="CAUSAL_LM",
+        target_modules=list(config.target_modules),
+    )
+    model = get_peft_model(model, lora_cfg)
+    model.print_trainable_parameters()
+
+    processor = transformers.AutoProcessor.from_pretrained(spec.model_id, use_fast=True)
+    ip = processor.image_processor
+    shortest = min(int((getattr(ip, "size", None) or {}).get("shortest_edge", 65536)), max_pixels)
+    ip.size = {"longest_edge": max_pixels, "shortest_edge": shortest}
+    for attr, value in (("max_pixels", max_pixels), ("min_pixels", shortest)):
+        if hasattr(ip, attr):
+            setattr(ip, attr, value)
+    pad_id = getattr(processor.tokenizer, "pad_token_id", None)
+    think_kw = {"enable_thinking": config.enable_thinking} if spec.supports_thinking else {}
+
+    total_examples = int(math.ceil(len(rows) * config.epochs))
+    total_opt_steps = schedule[-1][0]
+    warmup_steps = max(1, int(total_opt_steps * config.warmup_ratio))
+
+    trainable_params = [p for p in model.parameters() if p.requires_grad]
+    try:
+        import bitsandbytes as bnb
+        optimizer = bnb.optim.PagedAdamW8bit(trainable_params, lr=config.learning_rate,
+                                             weight_decay=config.weight_decay)
+    except Exception:  # noqa: BLE001
+        optimizer = torch.optim.AdamW(trainable_params, lr=config.learning_rate, weight_decay=config.weight_decay)
+    scheduler = transformers.get_cosine_schedule_with_warmup(optimizer, warmup_steps, total_opt_steps)
+
+    # Build deterministic shuffled epoch order across ceil(epochs) passes.
+    rng = random.Random(config.seed)
+    stream: list[dict] = []
+    for _ in range(int(math.ceil(config.epochs))):
+        ep_rows = list(rows)
+        rng.shuffle(ep_rows)
+        stream.extend(ep_rows)
+    stream = stream[:total_examples]
+
+    print(f"[sft] {spec.model_id} | {len(rows)} rows x {config.epochs:g} ep = {total_examples} ex "
+          f"({total_opt_steps} opt steps, accum={config.grad_accum_steps}) | dtype={dtype_name} | "
+          f"4bit={config.quantize_4bit} | cap={config.max_visual_tokens} vt | schedule={schedule}")
+
+    model.train()
+    optimizer.zero_grad(set_to_none=True)
+    media_root = Path(media_root)
+    opt_step = 0
+    accum_count = 0
+    skipped_items = 0
+    running_loss = 0.0
+    loss_count = 0
+    loss_history: list[dict] = []
+    saved_ckpts: list[str] = []
+    t_start = time.perf_counter()
+
+    for idx, row in enumerate(stream, 1):
+        try:
+            image = load_image_clean(media_root / row["image"])
+            prompt_msgs, full_msgs = build_sft_messages(row["question"], row["answer"], config.prompt_preset)
+            prompt_txt = processor.apply_chat_template(prompt_msgs, add_generation_prompt=True, tokenize=False, **think_kw)
+            full_txt = processor.apply_chat_template(full_msgs, add_generation_prompt=False, tokenize=False, **think_kw)
+            prompt_in = processor(text=[prompt_txt], images=[image], return_tensors="pt")
+            full_in = processor(text=[full_txt], images=[image], return_tensors="pt")
+            labels_list = mask_prompt_labels(
+                full_in["input_ids"][0].tolist(), prompt_in["input_ids"][0].tolist(), pad_token_id=pad_id)
+            full_in = {k: v.to(model.device) for k, v in full_in.items()}
+            if "pixel_values" in full_in:
+                full_in["pixel_values"] = full_in["pixel_values"].to(dtype)
+            full_in["labels"] = torch.tensor([labels_list], dtype=torch.long, device=model.device)
+
+            with torch.amp.autocast("cuda", dtype=dtype):
+                loss = model(**full_in).loss
+            if not torch.isfinite(loss):
+                raise RuntimeError(f"non-finite loss {float(loss.item())}")
+            (loss / config.grad_accum_steps).backward()
+            running_loss += float(loss.item())
+            loss_count += 1
+            accum_count += 1
+            del prompt_in, full_in, loss
+        except Exception as exc:  # noqa: BLE001
+            skipped_items += 1
+            print(f"  [sft skip #{skipped_items}] id={str(row['id'])[:12]}: {type(exc).__name__}: {str(exc)[:180]}")
+            torch.cuda.empty_cache()
+
+        is_last = idx == len(stream)
+        if accum_count >= config.grad_accum_steps or (is_last and accum_count > 0):
+            torch.nn.utils.clip_grad_norm_(trainable_params, config.max_grad_norm)
+            optimizer.step()
+            scheduler.step()
+            optimizer.zero_grad(set_to_none=True)
+            opt_step += 1
+            accum_count = 0
+
+            if opt_step % log_every_steps == 0 or opt_step == 1 or opt_step in schedule_map:
+                avg_loss = running_loss / max(1, loss_count)
+                elapsed_min = (time.perf_counter() - t_start) / 60.0
+                eta_min = elapsed_min * max(0, total_opt_steps - opt_step) / max(1, opt_step)
+                lr_now = scheduler.get_last_lr()[0]
+                print(f"  step {opt_step:4d}/{total_opt_steps} | loss={avg_loss:.4f} | lr={lr_now:.2e} | "
+                      f"elapsed={elapsed_min:.1f}m eta={eta_min:.1f}m | skipped={skipped_items}", flush=True)
+                loss_history.append({"step": opt_step, "loss": round(avg_loss, 5), "lr": lr_now})
+                running_loss, loss_count = 0.0, 0
+
+            if opt_step in schedule_map:
+                tag = schedule_map[opt_step]
+                ckpt_dir = output_dir / tag
+                ckpt_dir.mkdir(parents=True, exist_ok=True)
+                model.save_pretrained(ckpt_dir)
+                saved_ckpts.append(str(ckpt_dir))
+                print(f"[sft] saved adapter checkpoint -> {ckpt_dir}", flush=True)
+
+    meta = {
+        "config": asdict(config),
+        "model_id": spec.model_id,
+        "dtype": dtype_name,
+        "device": torch.cuda.get_device_name(0),
+        "n_train_rows": len(rows),
+        "total_opt_steps": opt_step,
+        "skipped_items": skipped_items,
+        "elapsed_min": round((time.perf_counter() - t_start) / 60.0, 2),
+        "checkpoints": saved_ckpts,
+        "loss_history": loss_history,
+        "timestamp": time.strftime("%Y-%m-%dT%H:%M:%S"),
+    }
+    (output_dir / "sft_meta.json").write_text(json.dumps(meta, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    del model, optimizer, scheduler
+    release_models()
+    return meta

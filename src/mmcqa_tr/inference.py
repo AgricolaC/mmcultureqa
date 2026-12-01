@@ -33,6 +33,7 @@ _CONFIG_KEYS = (
     "max_visual_tokens",
     "quantize_4bit",
     "skip_visual_4bit",
+    "adapter_path",
     "enable_thinking",
     "max_new_tokens",
     "few_shot_ids",
@@ -52,11 +53,14 @@ class ModelSpec:
 
 MODEL_PRESETS: dict[str, ModelSpec] = {
     "qwen25_omni_3b": ModelSpec("Qwen/Qwen2.5-Omni-3B", 28, 512, 1024, "qwen25_omni", False),
-    # default Colab Run 2
+    # default Colab T4 Run 2
     "qwen3_vl_8b": ModelSpec("Qwen/Qwen3-VL-8B-Instruct", 32, 512, 1280, "auto_vlm", False),
-    # opt-in; enable_thinking defaults to False; drop on Colab if > 15 s/item or OOM in the smoke test
+    # Colab Pro A100 / L4 (transformers 4.57.6 compatible, zero env upgrade)
+    "qwen3_vl_30b_a3b": ModelSpec("Qwen/Qwen3-VL-30B-A3B-Instruct", 32, 768, 1536, "auto_vlm", False),
+    "qwen3_vl_32b": ModelSpec("Qwen/Qwen3-VL-32B-Instruct", 32, 768, 1536, "auto_vlm", False),
+    # transformers >= 5.0 (Cell 2b isolated scorer venv)
     "qwen35_9b": ModelSpec("Qwen/Qwen3.5-9B", 32, 512, 1280, "auto_vlm", True),
-    # Heron target, not for a T4
+    "qwen35_27b": ModelSpec("Qwen/Qwen3.5-27B", 32, 768, 1536, "auto_vlm", True),
     "qwen35_35b_a3b": ModelSpec("Qwen/Qwen3.5-35B-A3B", 32, 768, 1536, "auto_vlm", True),
 }
 
@@ -143,22 +147,24 @@ class _Backend:
 
 
 def load_backend(spec: ModelSpec, *, max_visual_tokens: int, quantize_4bit: bool,
-                 skip_visual_4bit: bool = True) -> _Backend:
-    """Load (or reuse) the model and a processor capped at ``max_visual_tokens``."""
+                 skip_visual_4bit: bool = True, adapter_path: str | Path | None = None) -> _Backend:
+    """Load (or reuse) the model (optionally with a PEFT LoRA adapter) capped at ``max_visual_tokens``."""
     import torch
     import transformers
 
     if not torch.cuda.is_available():
-        raise RuntimeError("No GPU. Runtime -> Change runtime type -> T4 GPU.")
+        raise RuntimeError("No GPU. Runtime -> Change runtime type -> T4/L4/A100 GPU.")
     major, minor = torch.cuda.get_device_capability(0)
     dtype_name = select_compute_dtype(major)
     dtype = getattr(torch, dtype_name)
+    adapter_key = str(Path(adapter_path).resolve()) if adapter_path else None
     device_info = {"device": torch.cuda.get_device_name(0), "compute_capability": [major, minor],
                    "bf16_supported_reported": bool(torch.cuda.is_bf16_supported()),
-                   "quantize_4bit": quantize_4bit, "skip_visual_4bit": skip_visual_4bit}
+                   "quantize_4bit": quantize_4bit, "skip_visual_4bit": skip_visual_4bit,
+                   "adapter_path": adapter_key}
     max_pixels = visual_tokens_to_max_pixels(spec, max_visual_tokens)
 
-    key = (spec.model_id, quantize_4bit, skip_visual_4bit, dtype_name)
+    key = (spec.model_id, quantize_4bit, skip_visual_4bit, dtype_name, adapter_key)
     if key not in _MODEL_CACHE:
         release_models()
         quant = None
@@ -176,6 +182,10 @@ def load_backend(spec: ModelSpec, *, max_visual_tokens: int, quantize_4bit: bool
             model = transformers.Qwen2_5OmniThinkerForConditionalGeneration.from_pretrained(spec.model_id, **common)
         else:
             model = transformers.AutoModelForImageTextToText.from_pretrained(spec.model_id, **common)
+        if adapter_key is not None:
+            from peft import PeftModel
+
+            model = PeftModel.from_pretrained(model, adapter_key)
         model.eval()
         _MODEL_CACHE[key] = (model,)
     (model,) = _MODEL_CACHE[key]
@@ -192,7 +202,8 @@ def load_backend(spec: ModelSpec, *, max_visual_tokens: int, quantize_4bit: bool
             if hasattr(ip, attr):
                 setattr(ip, attr, value)
     vis_mode = f"skip={list(VISUAL_SKIP_MODULES)}" if (quantize_4bit and skip_visual_4bit) else f"4bit={quantize_4bit}"
-    print(f"[inference] {spec.model_id} | dtype {dtype_name} | cc {major}.{minor} | {vis_mode} | "
+    adp_tag = f" | adapter={Path(adapter_key).name}" if adapter_key else ""
+    print(f"[inference] {spec.model_id}{adp_tag} | dtype {dtype_name} | cc {major}.{minor} | {vis_mode} | "
           f"bf16_supported() reports {device_info['bf16_supported_reported']} | "
           f"cap {max_visual_tokens} visual tokens = {max_pixels} px")
     return _Backend(spec, model, processor, dtype_name, device_info)
@@ -235,7 +246,8 @@ def _write_meta(path: Path, meta: dict) -> None:
 
 def run_experiment(rows: list[dict], media_root: Path, out_jsonl: Path, *, model_key: str, prompt_preset: str,
                    max_visual_tokens: int, quantize_4bit: bool = True, skip_visual_4bit: bool = True,
-                   max_new_tokens: int = 32, enable_thinking: bool = False, few_shot: list[dict] | None = None,
+                   adapter_path: str | Path | None = None, max_new_tokens: int = 32,
+                   enable_thinking: bool = False, few_shot: list[dict] | None = None,
                    few_shot_retriever=None, few_shot_k: int = 4, limit: int | None = None,
                    kill_sec_per_item: float | None = None, max_retries: int = DEFAULT_MAX_RETRIES) -> dict:
     """Answer ``rows`` (first ``limit``), appending one checkpoint record per item.
@@ -259,12 +271,14 @@ def run_experiment(rows: list[dict], media_root: Path, out_jsonl: Path, *, model
         raise ValueError("pass either static few_shot or few_shot_retriever, not both")
     few_shot_ids = [str(r["id"]) for r in few_shot or []]
     retriever_id = f"{few_shot_retriever.fingerprint}:k={few_shot_k}" if few_shot_retriever is not None else None
+    adapter_str = str(Path(adapter_path).resolve()) if adapter_path else None
     config = {
         "model_key": model_key,
         "prompt_preset": prompt_preset,
         "max_visual_tokens": max_visual_tokens,
         "quantize_4bit": quantize_4bit,
         "skip_visual_4bit": skip_visual_4bit,
+        "adapter_path": adapter_str,
         "enable_thinking": enable_thinking,
         "max_new_tokens": max_new_tokens,
         "few_shot_ids": few_shot_ids,
@@ -288,7 +302,11 @@ def run_experiment(rows: list[dict], media_root: Path, out_jsonl: Path, *, model
         def _rec_val(k: str):
             if k in rec:
                 return rec[k]
-            return False if k == "skip_visual_4bit" else config[k]
+            if k == "skip_visual_4bit":
+                return False
+            if k == "adapter_path":
+                return None
+            return config[k]
         if any(_rec_val(k) != config[k] for k in _CONFIG_KEYS):
             raise ValueError(f"{out_jsonl} holds records from a different config "
                              f"({ {k: _rec_val(k) for k in _CONFIG_KEYS} } vs {config}); use a new file")
@@ -297,7 +315,7 @@ def run_experiment(rows: list[dict], media_root: Path, out_jsonl: Path, *, model
           + (f", {dropped} corrupt lines dropped" if dropped else ""))
 
     backend = (load_backend(spec, max_visual_tokens=max_visual_tokens, quantize_4bit=quantize_4bit,
-                            skip_visual_4bit=skip_visual_4bit) if todo else None)
+                            skip_visual_4bit=skip_visual_4bit, adapter_path=adapter_str) if todo else None)
     seconds: list[float] = []
     killed, diagnostic, max_tokens_seen = False, "", 0
     for i, row in enumerate(todo, 1):
