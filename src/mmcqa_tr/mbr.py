@@ -22,7 +22,8 @@ import tempfile
 from collections.abc import Callable
 from pathlib import Path
 
-from .postprocess import clean_tr_answer
+if __name__ != "__main__":
+    from .postprocess import clean_tr_answer
 
 SimilarityFn = Callable[[list[tuple[str, str]]], list[float]]
 

@@ -1,6 +1,6 @@
 import pytest
 
-from mmcqa_tr.mbr import mbr_consensus, select_mbr_candidate
+from mmcqa_tr.mbr import mbr_consensus, official_mmbert_similarity_fn, select_mbr_candidate
 
 
 def _char_jaccard(pairs: list[tuple[str, str]]) -> list[float]:
@@ -79,3 +79,22 @@ def test_mbr_consensus_rejects_bad_inputs():
         mbr_consensus([("a", {}, -1.0)], ["q1"], similarity_fn=_char_jaccard)
     with pytest.raises(ValueError, match="similarity_fn or repo_dir"):
         mbr_consensus([("a", {}, 1.0)], ["q1"])
+
+
+def test_official_mmbert_similarity_subprocess_worker(tmp_path):
+    scorer_dir = tmp_path / "scorer"
+    scorer_dir.mkdir()
+    (scorer_dir / "backbone.py").write_text(
+        "class _Tensor:\n"
+        "    def __init__(self, vals): self._vals = vals\n"
+        "    def tolist(self): return self._vals\n"
+        "class _Scorer:\n"
+        "    def score(self, cands, refs):\n"
+        "        f1 = [1.0 if a == b else 0.5 for a, b in zip(cands, refs)]\n"
+        "        return None, None, _Tensor(f1)\n"
+        "def _clean(s): return s.strip().lower()\n"
+        "def get_scorer(): return _Scorer()\n",
+        encoding="utf-8",
+    )
+    sim_fn = official_mmbert_similarity_fn(tmp_path, force_cpu=False)
+    assert sim_fn([("Tuğla", "tuğla"), ("Altın", "Sarı")]) == [1.0, 0.5]
