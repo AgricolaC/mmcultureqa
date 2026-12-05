@@ -447,6 +447,50 @@ def test_load_backend_skips_visual_modules_and_sets_use_fast(monkeypatch):
         inference._MODEL_CACHE.clear()
 
 
+def test_configure_image_processor_cap_handles_dict_and_sizedict():
+    import dataclasses
+    import types
+
+    @dataclasses.dataclass
+    class FakeSizeDict:
+        height: int | None = None
+        width: int | None = None
+        longest_edge: int | None = None
+        shortest_edge: int | None = None
+        min_pixels: int | None = None
+        max_pixels: int | None = None
+
+    cap = 1280 * 32 * 32
+
+    # transformers 5.x SizeDict (longest_edge/shortest_edge, no ip.max_pixels attribute)
+    p5 = types.SimpleNamespace(image_processor=types.SimpleNamespace(
+        size=FakeSizeDict(longest_edge=16_777_216, shortest_edge=65536),
+    ))
+    inference.configure_image_processor_cap(p5, cap)
+    assert isinstance(p5.image_processor.size, FakeSizeDict)
+    assert p5.image_processor.size.longest_edge == cap
+    assert p5.image_processor.size.shortest_edge == 65536
+
+    # transformers 5.x SizeDict using max_pixels/min_pixels fields
+    p5_mp = types.SimpleNamespace(image_processor=types.SimpleNamespace(
+        size=FakeSizeDict(max_pixels=16_777_216, min_pixels=65536),
+    ))
+    inference.configure_image_processor_cap(p5_mp, cap)
+    assert p5_mp.image_processor.size.max_pixels == cap
+    assert p5_mp.image_processor.size.min_pixels == 65536
+
+    # transformers 4.x dict + top-level max_pixels/min_pixels
+    p4 = types.SimpleNamespace(image_processor=types.SimpleNamespace(
+        size={"longest_edge": 16_777_216, "shortest_edge": 65536},
+        max_pixels=16_777_216,
+        min_pixels=65536,
+    ))
+    inference.configure_image_processor_cap(p4, cap)
+    assert p4.image_processor.size == {"longest_edge": cap, "shortest_edge": 65536}
+    assert p4.image_processor.max_pixels == cap
+    assert p4.image_processor.min_pixels == 65536
+
+
 def test_run_experiment_ocr_routed_skips_exemplars_only_for_ocr_questions(media, tmp_path, monkeypatch):
     from mmcqa_tr.retriever import QuestionTemplateRetriever
 

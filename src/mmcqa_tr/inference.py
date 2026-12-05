@@ -13,6 +13,7 @@ the run raises if the cap was not applied.
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import os
 import statistics
@@ -244,6 +245,54 @@ class _Backend:
         return list(zip(outs, grids))
 
 
+def _first_int(*vals: int | None, default: int = 65536) -> int:
+    for v in vals:
+        if v is not None:
+            return int(v)
+    return default
+
+
+def configure_image_processor_cap(processor, max_pixels: int) -> None:
+    """Cap ``processor.image_processor`` pixel bounds across transformers 4.x dicts and 5.x ``SizeDict``."""
+    ip = getattr(processor, "image_processor", None)
+    if ip is None:
+        return
+    ip_size = getattr(ip, "size", None)
+    if isinstance(ip_size, dict):
+        shortest = min(_first_int(ip_size.get("shortest_edge"), ip_size.get("min_pixels")), max_pixels)
+        updated = dict(ip_size)
+        if "longest_edge" in updated:
+            updated["longest_edge"] = max_pixels
+            updated["shortest_edge"] = shortest
+        if "max_pixels" in updated:
+            updated["max_pixels"] = max_pixels
+            updated["min_pixels"] = shortest
+        ip.size = updated
+    elif ip_size is not None and (
+        getattr(ip_size, "longest_edge", None) is not None or getattr(ip_size, "max_pixels", None) is not None
+    ):
+        shortest = min(_first_int(getattr(ip_size, "shortest_edge", None), getattr(ip_size, "min_pixels", None)),
+                       max_pixels)
+        changes = {}
+        if getattr(ip_size, "longest_edge", None) is not None:
+            changes["longest_edge"] = max_pixels
+            changes["shortest_edge"] = shortest
+        if getattr(ip_size, "max_pixels", None) is not None:
+            changes["max_pixels"] = max_pixels
+            changes["min_pixels"] = shortest
+        if dataclasses.is_dataclass(ip_size):
+            ip.size = dataclasses.replace(ip_size, **changes)
+        else:
+            for k, v in changes.items():
+                setattr(ip_size, k, v)
+    else:
+        shortest = min(_first_int(getattr(ip, "min_pixels", None)), max_pixels)
+
+    for attr, value in (("max_pixels", max_pixels), ("min_pixels", shortest)):
+        if hasattr(ip, attr):
+            setattr(ip, attr, value)
+
+
 def load_backend(spec: ModelSpec, *, max_visual_tokens: int, quantize_4bit: bool,
                  skip_visual_4bit: bool = True, adapter_path: str | Path | None = None) -> _Backend:
     """Load (or reuse) the model (optionally with a PEFT LoRA adapter) capped at ``max_visual_tokens``."""
@@ -300,15 +349,7 @@ def load_backend(spec: ModelSpec, *, max_visual_tokens: int, quantize_4bit: bool
             spec.model_id, max_pixels=max_pixels, use_fast=True)
     else:
         processor = transformers.AutoProcessor.from_pretrained(spec.model_id, use_fast=True)
-        ip = processor.image_processor
-        ip_size = getattr(ip, "size", None)
-        if hasattr(ip, "max_pixels") or (isinstance(ip_size, dict) and "longest_edge" in ip_size):
-            shortest = min(int((ip_size or {}).get("shortest_edge", 65536)), max_pixels)
-            if isinstance(ip_size, dict) and "longest_edge" in ip_size:
-                ip.size = {"longest_edge": max_pixels, "shortest_edge": shortest}
-            for attr, value in (("max_pixels", max_pixels), ("min_pixels", shortest)):
-                if hasattr(ip, attr):
-                    setattr(ip, attr, value)
+        configure_image_processor_cap(processor, max_pixels)
     vis_mode = f"skip={list(VISUAL_SKIP_MODULES)}" if (quantize_4bit and skip_visual_4bit) else f"4bit={quantize_4bit}"
     adp_tag = f" | adapter={Path(adapter_key).name}" if adapter_key else ""
     print(f"[inference] {spec.model_id}{adp_tag} | dtype {dtype_name} | cc {major}.{minor} | {vis_mode} | "

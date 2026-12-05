@@ -18,7 +18,14 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 
 from .data import load_image_clean
-from .inference import MODEL_PRESETS, VISUAL_SKIP_MODULES, release_models, select_compute_dtype, visual_tokens_to_max_pixels
+from .inference import (
+    MODEL_PRESETS,
+    VISUAL_SKIP_MODULES,
+    configure_image_processor_cap,
+    release_models,
+    select_compute_dtype,
+    visual_tokens_to_max_pixels,
+)
 from .prompts import FEW_SHOT_PRESETS, prompt_parts
 
 DEFAULT_LORA_MODULES = ("q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj")
@@ -392,15 +399,7 @@ def train_qlora_sft(
     model.print_trainable_parameters()
 
     processor = transformers.AutoProcessor.from_pretrained(spec.model_id, use_fast=True)
-    ip = processor.image_processor
-    ip_size = getattr(ip, "size", None)
-    if hasattr(ip, "max_pixels") or (isinstance(ip_size, dict) and "longest_edge" in ip_size):
-        shortest = min(int((ip_size or {}).get("shortest_edge", 65536)), max_pixels)
-        if isinstance(ip_size, dict) and "longest_edge" in ip_size:
-            ip.size = {"longest_edge": max_pixels, "shortest_edge": shortest}
-        for attr, value in (("max_pixels", max_pixels), ("min_pixels", shortest)):
-            if hasattr(ip, attr):
-                setattr(ip, attr, value)
+    configure_image_processor_cap(processor, max_pixels)
     pad_id = getattr(processor.tokenizer, "pad_token_id", None)
     think_kw = {"enable_thinking": config.enable_thinking} if spec.supports_thinking else {}
     # Extract exact assistant-start token sequence once so each training step encodes the image only ONCE.

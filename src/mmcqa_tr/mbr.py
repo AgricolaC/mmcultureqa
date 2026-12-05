@@ -101,6 +101,7 @@ def official_mmbert_similarity_fn(repo_dir: Path, *, force_cpu: bool = True,
         if not pairs:
             return []
         env = dict(os.environ)
+        env["MPLBACKEND"] = "Agg"
         if force_cpu:
             env["CUDA_VISIBLE_DEVICES"] = ""
         with tempfile.TemporaryDirectory(prefix="mmcqa_mbr_") as tmp:
@@ -112,7 +113,7 @@ def official_mmbert_similarity_fn(repo_dir: Path, *, force_cpu: bool = True,
             proc = subprocess.run(cmd, capture_output=True, text=True, env=env, check=False)
             if proc.returncode != 0 or not resp.exists():
                 tail = (proc.stdout[-1500:] + "\n" + proc.stderr[-3000:]).strip()
-                raise RuntimeError(f"MBR scorer subprocess failed (exit {proc.returncode}):\n{tail}")
+                raise RuntimeError(f"MBR scorer subprocess failed (exit {proc.returncode}, python={cmd[0]}):\n{tail}")
             return [float(x) for x in json.loads(resp.read_text(encoding="utf-8"))["f1"]]
 
     return _score_pairs

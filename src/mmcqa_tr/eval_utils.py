@@ -56,6 +56,8 @@ def filter_gold_for_predictions(gold_rows: list[dict], pred_rows: list[dict]) ->
 def scorer_env(force_cpu: bool) -> dict[str, str]:
     """Environment for the scorer subprocess; ``force_cpu`` hides every GPU."""
     env = dict(os.environ)
+    # Colab sets MPLBACKEND=module://matplotlib_inline.backend_inline, which fails on bert_score import in isolated venvs.
+    env["MPLBACKEND"] = "Agg"
     if force_cpu:
         env["CUDA_VISIBLE_DEVICES"] = ""
     return env
@@ -78,7 +80,7 @@ def _run_worker(gold_rows: list[dict], runs: dict[str, list[dict]], repo_dir: Pa
         proc = subprocess.run(cmd, capture_output=True, text=True, env=scorer_env(force_cpu), check=False)
         if proc.returncode != 0 or not resp.exists():
             tail = (proc.stdout[-1500:] + "\n" + proc.stderr[-3000:]).strip()
-            raise RuntimeError(f"official scorer subprocess failed (exit {proc.returncode}):\n{tail}")
+            raise RuntimeError(f"official scorer subprocess failed (exit {proc.returncode}, python={cmd[0]}):\n{tail}")
         return json.loads(resp.read_text(encoding="utf-8"))
 
 

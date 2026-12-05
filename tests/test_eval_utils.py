@@ -107,8 +107,10 @@ def test_paired_bootstrap_rejects_unpaired_input():
 # ----------------------------------------------------------------------------- scorer subprocess
 def test_scorer_env_forces_cpu(monkeypatch):
     monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "0")
+    monkeypatch.setenv("MPLBACKEND", "module://matplotlib_inline.backend_inline")
     assert scorer_env(True)["CUDA_VISIBLE_DEVICES"] == ""
     assert scorer_env(False)["CUDA_VISIBLE_DEVICES"] == "0"
+    assert scorer_env(True)["MPLBACKEND"] == "Agg"
 
 
 FAKE_BACKBONE = textwrap.dedent('''
@@ -194,8 +196,9 @@ def test_score_raw_and_cleaned_reports_lift(fake_repo):
 
 def test_scorer_failure_is_visible(fake_repo):
     (fake_repo / "scorer" / "backbone.py").write_text("raise ImportError('no bert_score')\n", encoding="utf-8")
-    with pytest.raises(RuntimeError, match="no bert_score"):
+    with pytest.raises(RuntimeError, match="no bert_score") as exc_info:
         score_with_official_backbone(_gold(5), [{"id": "0000", "answer": "2"}], fake_repo)
+    assert sys.executable in str(exc_info.value)
 
 
 FAKE_CHECKER = textwrap.dedent('''
