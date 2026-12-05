@@ -33,13 +33,15 @@ _COUNT_RE = re.compile(r"\b(kaç\w*|sayısı|adet|tane)\b")
 _OCR_RE = re.compile(r"(yazmakta|yazılı|yazıyor|yazar|tabela|levha|plaka|kelime|harf|ifade|etiket)")
 _OCR_ASK_RE = re.compile(
     r"(?:ne\s+yaz\w*|hangi\s+(?:\w+\s+){0,2}(?:yaz\w*|kelime\w*|harf\w*|ifade\w*|rakam\w*|sayı\w*|"
-    r"metin\w*|marka\w*|şirket\w*|banka\w*|isim\w*|ad\w*|plaka\w*|kod\w*|numara\w*)"
+    r"metin\w*|marka\w*|şirket\w*|banka\w*|isim\w*|ad\w*|plaka\w*|kod\w*|numara\w*|kurum\w*|kısaltma\w*)"
     r"|(?:yazmakta\w*|yazılıdır|yazmaktadır|yazıyor\w*|yazar)\s*\??$"
-    r"|(?:kelime\w*|harf\w*|ifade\w*|yazı\w*|metin\w*|plaka\w*|etiket\w*)\s+(?:nedir|nelerdir|hangisidir)\s*\??$)"
+    r"|(?:kelime\w*|harf\w*|ifade\w*|yazı\w*|metin\w*|plaka\w*|etiket\w*|lafız\w*|kod\w*|kısaltma\w*)\s+(?:nedir|nelerdir|hangisidir)\s*\??$"
+    r"|(?:yazılmış|yazılı|yazan)\s+(?:olan\s+)?(?:\w+\s+){0,3}(?:isim\w*|ad\w*|kod\w*|numara\w*|lafız\w*|kelime\w*|ifade\w*|metin\w*|kısaltma\w*)(?:\s+\w+){0,4}\s+(?:nedir|nelerdir|hangisidir)\s*\??$"
+    r"|(?:levha\w*|tabela\w*|pano\w*|etiket\w*|pankart\w*)\s+(?:\w+\s+){0,4}(?:isim\w*|ad\w*|kısaltma\w*|kod\w*)\s+(?:nedir|nelerdir|yer\s+almaktadır)\s*\??$)"
 )
-_OCR_TAIL_RE = re.compile(r"(yazmakta|yazıyor|yazılıdır|yazar|kelime|harf|ifade|plaka)")
+_OCR_TAIL_RE = re.compile(r"(yazmakta|yazıyor|yazılıdır|yazar|kelime|harf|ifade|plaka|kısaltma|lafız)")
 _COUNT_TAIL_RE = re.compile(r"\b(?:kaç|sayısı)\b")
-_COLOR_TAIL_RE = re.compile(r"\b(?:renk|rengi|rengindedir)\b")
+_COLOR_TAIL_RE = re.compile(r"\b(?:renk|rengi|rengindedir|renktedir)\b")
 _SCHEMA_VERSION = "sov_tfidf_v1"
 
 
