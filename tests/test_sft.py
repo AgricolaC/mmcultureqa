@@ -97,3 +97,30 @@ def test_mask_labels_from_response_marker_uses_last_occurrence_and_falls_back():
     # Nothing after marker -> returns None
     assert mask_labels_from_response_marker([1, 2, 90, 91], [90, 91]) is None
     assert mask_labels_from_response_marker([1, 2, 90, 91, 0], [90, 91], pad_token_id=0) is None
+
+
+def test_incremental_sft_metrics_append_resume_filter_and_meta(tmp_path):
+    import json
+    from mmcqa_tr.sft import append_sft_metric, load_sft_metrics, rewrite_sft_metrics, write_sft_meta
+
+    assert load_sft_metrics(tmp_path) == []
+
+    append_sft_metric(tmp_path, {"step": 25, "loss": 1.5, "lr": 1e-4})
+    append_sft_metric(tmp_path, {"step": 50, "loss": 1.2, "lr": 9e-5, "checkpoint": "epoch_0.5"})
+    append_sft_metric(tmp_path, {"step": 75, "loss": 1.1, "lr": 8e-5})
+
+    # Simulate a truncated trailing line from a Colab disconnect mid-write
+    metrics_path = tmp_path / "sft_metrics.jsonl"
+    metrics_path.write_text(metrics_path.read_text(encoding="utf-8") + '{"step": 100, "loss":', encoding="utf-8")
+
+    all_valid = load_sft_metrics(tmp_path)
+    assert [e["step"] for e in all_valid] == [25, 50, 75]
+
+    resumed = load_sft_metrics(tmp_path, max_step=50)
+    assert [e["step"] for e in resumed] == [25, 50]
+
+    rewrite_sft_metrics(tmp_path, resumed)
+    assert [e["step"] for e in load_sft_metrics(tmp_path)] == [25, 50]
+
+    meta_path = write_sft_meta(tmp_path, {"status": "running", "loss_history": resumed})
+    assert json.loads(meta_path.read_text(encoding="utf-8")) == {"status": "running", "loss_history": resumed}

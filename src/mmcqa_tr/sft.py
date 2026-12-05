@@ -215,6 +215,59 @@ def find_resume_checkpoint(output_dir: Path, schedule: list[tuple[int, str]]) ->
     return None
 
 
+def load_sft_metrics(output_dir: Path, max_step: int | None = None) -> list[dict]:
+    """Load persisted step metrics from ``sft_metrics.jsonl``, ignoring truncated lines.
+
+    When ``max_step`` is set, only entries with ``step <= max_step`` are returned so
+    mid-run resume discards uncheckpointed tail steps from a crashed attempt.
+    """
+    metrics_path = Path(output_dir) / "sft_metrics.jsonl"
+    if not metrics_path.exists():
+        return []
+    entries: list[dict] = []
+    for raw in metrics_path.read_text(encoding="utf-8", errors="replace").splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        try:
+            item = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(item, dict):
+            continue
+        if max_step is not None and item.get("step", 0) > max_step:
+            continue
+        entries.append(item)
+    return entries
+
+
+def rewrite_sft_metrics(output_dir: Path, entries: list[dict]) -> Path:
+    """Atomically overwrite ``sft_metrics.jsonl`` with ``entries``."""
+    metrics_path = Path(output_dir) / "sft_metrics.jsonl"
+    metrics_path.parent.mkdir(parents=True, exist_ok=True)
+    body = "".join(json.dumps(e, ensure_ascii=False) + "\n" for e in entries)
+    metrics_path.write_text(body, encoding="utf-8")
+    return metrics_path
+
+
+def append_sft_metric(output_dir: Path, entry: dict) -> Path:
+    """Append and flush a single metric record to ``sft_metrics.jsonl``."""
+    metrics_path = Path(output_dir) / "sft_metrics.jsonl"
+    metrics_path.parent.mkdir(parents=True, exist_ok=True)
+    with metrics_path.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
+        fh.flush()
+    return metrics_path
+
+
+def write_sft_meta(output_dir: Path, meta: dict) -> Path:
+    """Write ``sft_meta.json`` to ``output_dir``."""
+    meta_path = Path(output_dir) / "sft_meta.json"
+    meta_path.parent.mkdir(parents=True, exist_ok=True)
+    meta_path.write_text(json.dumps(meta, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    return meta_path
+
+
 def train_qlora_sft(
     train_rows: list[dict],
     media_root: Path,
@@ -383,11 +436,33 @@ def train_qlora_sft(
     skipped_items = 0
     running_loss = 0.0
     loss_count = 0
-    loss_history: list[dict] = []
+    loss_history = load_sft_metrics(output_dir, max_step=resume_step) if resume_step > 0 else []
+    if resume_step > 0 and (loss_history or (output_dir / "sft_metrics.jsonl").exists()):
+        rewrite_sft_metrics(output_dir, loss_history)
     saved_ckpts: list[str] = [str(output_dir / tag) for step, tag in schedule
                               if step <= resume_step and (output_dir / tag / "adapter_config.json").exists()]
     t_start = time.perf_counter()
     prefetch_depth = 4
+    device_name = torch.cuda.get_device_name(0)
+
+    def _build_meta(status: str) -> dict:
+        return {
+            "status": status,
+            "config": asdict(config),
+            "model_id": spec.model_id,
+            "dtype": dtype_name,
+            "device": device_name,
+            "n_train_rows": len(rows),
+            "total_opt_steps": opt_step,
+            "target_opt_steps": total_opt_steps,
+            "skipped_items": skipped_items,
+            "elapsed_min": round((time.perf_counter() - t_start) / 60.0, 2),
+            "checkpoints": list(saved_ckpts),
+            "loss_history": list(loss_history),
+            "timestamp": time.strftime("%Y-%m-%dT%H:%M:%S"),
+        }
+
+    write_sft_meta(output_dir, _build_meta("running"))
 
     with ThreadPoolExecutor(max_workers=2) as pool:
         pending = [pool.submit(load_image_clean, media_root / r["image"]) for r in stream[:prefetch_depth]]
@@ -445,7 +520,19 @@ def train_qlora_sft(
                     lr_now = scheduler.get_last_lr()[0]
                     print(f"  step {opt_step:4d}/{total_opt_steps} | loss={avg_loss:.4f} | lr={lr_now:.2e} | "
                           f"elapsed={elapsed_min:.1f}m eta={eta_min:.1f}m | skipped={skipped_items}", flush=True)
-                    loss_history.append({"step": opt_step, "loss": round(avg_loss, 5), "lr": lr_now})
+                    entry = {
+                        "step": opt_step,
+                        "loss": round(avg_loss, 5),
+                        "lr": lr_now,
+                        "elapsed_min": round(elapsed_min, 2),
+                        "eta_min": round(eta_min, 2),
+                        "skipped": skipped_items,
+                        "timestamp": time.strftime("%Y-%m-%dT%H:%M:%S"),
+                    }
+                    if opt_step in schedule_map:
+                        entry["checkpoint"] = schedule_map[opt_step]
+                    loss_history.append(entry)
+                    append_sft_metric(output_dir, entry)
                     running_loss, loss_count = 0.0, 0
 
                 if opt_step in schedule_map:
@@ -454,22 +541,11 @@ def train_qlora_sft(
                     ckpt_dir.mkdir(parents=True, exist_ok=True)
                     model.save_pretrained(ckpt_dir)
                     saved_ckpts.append(str(ckpt_dir))
+                    write_sft_meta(output_dir, _build_meta("running"))
                     print(f"[sft] saved adapter checkpoint -> {ckpt_dir}", flush=True)
 
-    meta = {
-        "config": asdict(config),
-        "model_id": spec.model_id,
-        "dtype": dtype_name,
-        "device": torch.cuda.get_device_name(0),
-        "n_train_rows": len(rows),
-        "total_opt_steps": opt_step,
-        "skipped_items": skipped_items,
-        "elapsed_min": round((time.perf_counter() - t_start) / 60.0, 2),
-        "checkpoints": saved_ckpts,
-        "loss_history": loss_history,
-        "timestamp": time.strftime("%Y-%m-%dT%H:%M:%S"),
-    }
-    (output_dir / "sft_meta.json").write_text(json.dumps(meta, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    meta = _build_meta("completed")
+    write_sft_meta(output_dir, meta)
     del model, optimizer, scheduler
     release_models()
     return meta
