@@ -3,21 +3,49 @@ import pytest
 from mmcqa_tr.sft import (
     DEFAULT_LORA_MODULES,
     MOE_ATTN_LORA_MODULES,
+    SftConfig,
     build_sft_messages,
     compute_checkpoint_schedule,
     mask_prompt_labels,
     recommended_sft_config,
+    rslora_alpha,
     validate_no_split_leakage,
 )
 
 
+def test_rslora_alpha_scales_with_sqrt_rank():
+    assert rslora_alpha(8) == 6
+    assert rslora_alpha(16) == 8
+    assert rslora_alpha(32) == 11
+    assert rslora_alpha(64) == 16
+    assert rslora_alpha(16, target_scale=4.0) == 16
+    with pytest.raises(ValueError):
+        rslora_alpha(0)
+    with pytest.raises(ValueError):
+        rslora_alpha(16, target_scale=0.0)
+
+
 def test_recommended_sft_config_adapts_to_gpu_vram_and_moe():
+    defaults = SftConfig()
+    assert defaults.use_rslora is True and defaults.lora_r == 16 and defaults.lora_alpha == 8
+
     c80 = recommended_sft_config("qwen3_vl_8b", 80.0)
     assert c80.quantize_4bit is False and c80.max_visual_tokens == 1280
     assert c80.target_modules == DEFAULT_LORA_MODULES
+    assert c80.use_rslora is True and c80.lora_alpha == 8
 
-    c40 = recommended_sft_config("qwen3_vl_8b", 40.0)
+    c40 = recommended_sft_config("qwen3_vl_8b", 40.0, lora_r=32)
     assert c40.quantize_4bit is True and c40.max_visual_tokens == 1024
+    assert c40.lora_r == 32 and c40.lora_alpha == 11
+
+    c_hot = recommended_sft_config("qwen3_vl_8b", 40.0, lora_r=16, rslora_scale=4.0)
+    assert c_hot.lora_alpha == 16
+
+    c_std = recommended_sft_config("qwen3_vl_8b", 40.0, lora_r=32, use_rslora=False)
+    assert c_std.use_rslora is False and c_std.lora_alpha == 64
+
+    c_override = recommended_sft_config("qwen3_vl_8b", 40.0, lora_r=32, lora_alpha=24)
+    assert c_override.lora_alpha == 24
 
     c32 = recommended_sft_config("qwen3_vl_32b", 80.0)
     assert c32.quantize_4bit is True and c32.learning_rate == 5e-5

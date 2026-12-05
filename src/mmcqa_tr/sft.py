@@ -24,6 +24,14 @@ from .prompts import FEW_SHOT_PRESETS, prompt_parts
 DEFAULT_LORA_MODULES = ("q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj")
 MOE_ATTN_LORA_MODULES = ("q_proj", "k_proj", "v_proj", "o_proj")
 MOE_MODEL_KEYS = {"qwen3_vl_30b_a3b", "qwen35_35b_a3b", "gemma4_26b_a4b"}
+DEFAULT_RSLORA_SCALE = 2.0
+
+
+def rslora_alpha(lora_r: int, target_scale: float = DEFAULT_RSLORA_SCALE) -> int:
+    """Return integer ``lora_alpha`` keeping rsLoRA scaling ``alpha / sqrt(r) ~= target_scale``."""
+    if lora_r <= 0 or target_scale <= 0:
+        raise ValueError("lora_r and target_scale must be positive")
+    return max(1, int(round(target_scale * math.sqrt(lora_r))))
 
 
 @dataclass(frozen=True)
@@ -39,8 +47,9 @@ class SftConfig:
     weight_decay: float = 0.01
     max_grad_norm: float = 1.0
     lora_r: int = 16
-    lora_alpha: int = 32
+    lora_alpha: int = 8
     lora_dropout: float = 0.05
+    use_rslora: bool = True
     target_modules: tuple[str, ...] = DEFAULT_LORA_MODULES
     quantize_4bit: bool = True
     skip_visual_4bit: bool = True
@@ -50,7 +59,8 @@ class SftConfig:
     max_examples: int | None = None  # optional smoke cap
 
 
-def recommended_sft_config(model_key: str, gpu_mem_gb: float, **overrides) -> SftConfig:
+def recommended_sft_config(model_key: str, gpu_mem_gb: float, *,
+                           rslora_scale: float = DEFAULT_RSLORA_SCALE, **overrides) -> SftConfig:
     """Auto-select safe A100-40GB / A100-80GB / L4-24GB QLoRA defaults for ``model_key``."""
     if model_key not in MODEL_PRESETS:
         raise KeyError(f"unknown model_key {model_key!r}")
@@ -67,13 +77,19 @@ def recommended_sft_config(model_key: str, gpu_mem_gb: float, **overrides) -> Sf
         max_vt = 512
     target_modules = MOE_ATTN_LORA_MODULES if is_moe else DEFAULT_LORA_MODULES
     lr = 5e-5 if not is_small else 1e-4
+    use_rslora = bool(overrides.get("use_rslora", True))
+    lora_r = int(overrides.get("lora_r", 16))
     base = dict(
         model_key=model_key,
         max_visual_tokens=max_vt,
         quantize_4bit=quantize_4bit,
         target_modules=target_modules,
         learning_rate=lr,
+        use_rslora=use_rslora,
+        lora_r=lora_r,
     )
+    if "lora_alpha" not in overrides:
+        base["lora_alpha"] = rslora_alpha(lora_r, rslora_scale) if use_rslora else 2 * lora_r
     base.update(overrides)
     return SftConfig(**base)
 
@@ -367,6 +383,7 @@ def train_qlora_sft(
             r=config.lora_r,
             lora_alpha=config.lora_alpha,
             lora_dropout=config.lora_dropout,
+            use_rslora=config.use_rslora,
             bias="none",
             task_type="CAUSAL_LM",
             target_modules=list(config.target_modules),
@@ -423,10 +440,13 @@ def train_qlora_sft(
     if skip_examples > 0:
         stream = stream[skip_examples:]
 
+    lora_scale = (config.lora_alpha / math.sqrt(config.lora_r)) if config.use_rslora else (config.lora_alpha / config.lora_r)
+    lora_mode = "rs" if config.use_rslora else "std"
     resume_msg = f" | RESUME from {resume_tag} (step {resume_step}, skipped {skip_examples}/{total_examples} ex)" if resume_step else ""
     print(f"[sft] {spec.model_id} | {len(rows)} rows x {config.epochs:g} ep = {total_examples} ex "
           f"({total_opt_steps} opt steps, accum={config.grad_accum_steps}) | dtype={dtype_name} | "
-          f"4bit={config.quantize_4bit} | cap={config.max_visual_tokens} vt | schedule={schedule}{resume_msg}", flush=True)
+          f"4bit={config.quantize_4bit} | lora=r{config.lora_r}/a{config.lora_alpha}({lora_mode},s={lora_scale:.2f}) | "
+          f"cap={config.max_visual_tokens} vt | schedule={schedule}{resume_msg}", flush=True)
 
     model.train()
     optimizer.zero_grad(set_to_none=True)
